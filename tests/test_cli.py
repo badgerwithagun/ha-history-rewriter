@@ -44,6 +44,19 @@ def test_export_writes_to_stdout_and_restore_reads_stdin(millimetres, monkeypatc
     assert "Restored sensor.distance_millimetres" in capsys.readouterr().err
 
 
+def test_a_backup_with_its_entity_id_changed_gives_another_sensor_the_history(millimetres, monkeypatch, tmp_path, capsys):
+    new_sensors_first_hour = "2026-11-27T11:00"
+    millimetres.add_statistic(measurement("sensor.new", "mm"), hourly(None, None, 700.0))
+    assert run(millimetres, monkeypatch, "export", "--sensor", "sensor.distance_millimetres",
+               "--end", new_sensors_first_hour, "--config-dir", str(tmp_path)) == 0
+    backup = capsys.readouterr().out.replace('"sensor.distance_millimetres"', '"sensor.new"')
+
+    assert run(millimetres, monkeypatch, "restore", stdin=backup) == 0
+
+    assert stored_means(millimetres, "sensor.new") == {9: 511.0, 10: 513.0, 11: 700.0}
+    assert stored_means(millimetres, "sensor.distance_millimetres") == {9: 511.0, 10: 513.0, 11: 519.0}
+
+
 def test_rewrite_reads_the_template_from_stdin_and_writes_the_report_to_stdout(millimetres, monkeypatch, capsys):
     assert run(millimetres, monkeypatch, "rewrite", "--template", "-", *PERIOD, "--format", "csv", stdin=MILLIMETRES_TEMPLATE) == 0
     output = capsys.readouterr()
