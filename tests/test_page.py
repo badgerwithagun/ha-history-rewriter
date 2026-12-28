@@ -47,6 +47,11 @@ CHANGED = 30
 HEAT, ORPHAN = "sensor.heat_output", "sensor.orphan"
 RECORDED = [(30.0 + i - 20) * (10 if i < CHANGED else 14) for i in range(len(HOURS))]
 RECALCULATED = [(30.0 + i - 20) * 14 for i in range(len(HOURS))]
+SUPPLIED, DAILY, COST = "sensor.heat_supplied", "sensor.heat_supplied_daily", "sensor.heat_supplied_cost"
+DIAL, TURNED = "sensor.dial", "sensor.dial_turned"
+TURNS = [float(i) for i in range(len(HOURS))]
+DOUBLE = "0,0\n40,80"
+"""Its last old value leaves out the dial's last 7 hours."""
 
 
 @pytest.fixture(scope="module")
@@ -67,6 +72,10 @@ def home_assistant(tmp_path_factory):
         home_assistant.add_total("sensor.heat_meter", "kWh", dict(zip(HOURS, meter)))
         home_assistant.add_total("sensor.heat_supplied", "kWh", dict.fromkeys(HOURS, 0.0), states=meter)
         home_assistant.add_statistic("sensor.warm_flow", "°C", {hour: 30.0 + i for i, hour in enumerate(HOURS)})
+        for statistic_id, unit in ((DAILY, "kWh"), (COST, "GBP")):
+            home_assistant.add_total(statistic_id, unit, dict.fromkeys(HOURS, 0.0))
+        home_assistant.add_statistic(DIAL, "°", dict(zip(HOURS, TURNS)))
+        home_assistant.add_total(TURNED, "°", dict(zip(HOURS, TURNS)))
         home_assistant.run(set_up_template_sensors(home_assistant.hass))
         path = "/api/config/config_entries/flow"
         _, form = home_assistant.request(path, {"handler": "history_rewriter"}, home_assistant.admin_token)
@@ -80,6 +89,10 @@ async def set_up_template_sensors(hass):
 
     hass.states.async_set("sensor.flow_temperature", "50")
     hass.states.async_set("sensor.heat_meter", "48")
+    for statistic_id, name in (
+        (DAILY, "Heat supplied daily"), (COST, "Heat supplied cost"), (DIAL, "Dial"), (TURNED, "Dial turned")
+    ):
+        hass.states.async_set(statistic_id, "unknown", {"friendly_name": name})
     assert await async_setup_component(hass, "template", yaml.safe_load(TEMPLATES))
     await hass.async_block_till_done()
     registry = entity_registry.async_get(hass)
@@ -125,12 +138,20 @@ def wait_until_idle(home_assistant):
             pass
 
 
+def hourly_sums(home_assistant, statistic_id) -> list[float]:
+    return hourly(home_assistant, statistic_id, "sum")
+
+
 def hourly_means(home_assistant, statistic_id=HEAT) -> list[float]:
+    return hourly(home_assistant, statistic_id, "mean")
+
+
+def hourly(home_assistant, statistic_id, kind) -> list[float]:
     reply = home_assistant.command({
         "type": "recorder/statistics_during_period", "statistic_ids": [statistic_id], "period": "hour",
-        "start_time": HOURS[0].isoformat(), "end_time": THIS_HOUR.isoformat(), "types": ["mean"],
+        "start_time": HOURS[0].isoformat(), "end_time": THIS_HOUR.isoformat(), "types": [kind],
     })
-    return [row["mean"] for row in reply["result"][statistic_id]]
+    return [row[kind] for row in reply["result"][statistic_id]]
 
 
 def test_a_preview_is_written_then_undone(home_assistant):
@@ -216,9 +237,76 @@ def test_inputs_without_a_value_are_named(home_assistant):
     assert held["result"]["charts"]["mean"][0][2] == pytest.approx(60)
 
 
+def test_utility_meters_and_energy_costs_follow_the_sensor(home_assistant):
+    preview = run_to_its_end(
+        home_assistant, "preview", entity_id=SUPPLIED, utility_meters={DAILY: "daily"}, energy_costs={COST: 0.5}
+    )[-1]
+    assert [counts["statistic_id"] for counts in preview["result"]["statistics"]] == [SUPPLIED, DAILY, COST]
+
+    written = run_to_its_end(home_assistant, "write", preview=preview["id"])[-1]
+    assert hourly_sums(home_assistant, DAILY)[-1] == pytest.approx(47)
+    assert hourly_sums(home_assistant, COST)[-1] == pytest.approx(23.5)
+
+    run_to_its_end(home_assistant, "undo", backup=written["result"]["backup"])
+    assert hourly_sums(home_assistant, COST) == [0.0] * len(HOURS)
+
+
+def test_a_remap_is_written_then_undone(home_assistant):
+    preview = run_to_its_end(home_assistant, "preview_remap", statistic_id=DIAL, table=DOUBLE, sums=[TURNED])[-1]
+    dial, turned = preview["result"]["statistics"]
+    assert (dial["hours"], turned["hours"]) == (48, 48)
+    # Each hour's mean, min and max
+    assert dial["values_outside_table"] == 7 * 3
+    assert hourly_means(home_assistant, DIAL) == TURNS
+
+    written = run_to_its_end(home_assistant, "write", preview=preview["id"])[-1]
+    assert hourly_means(home_assistant, DIAL) == pytest.approx([min(2 * turn, 80) for turn in TURNS])
+    assert hourly_sums(home_assistant, TURNED)[10] == pytest.approx(20)
+
+    run_to_its_end(home_assistant, "undo", backup=written["result"]["backup"])
+    assert hourly_means(home_assistant, DIAL) == TURNS
+    assert hourly_sums(home_assistant, TURNED) == TURNS
+
+
+def test_a_table_that_cant_be_used_is_refused(home_assistant):
+    failed = run_to_its_end(home_assistant, "preview_remap", statistic_id=DIAL, table="5,1\n5,2")[-1]
+    assert (failed["status"], "must increase" in failed["error"]) == ("failed", True)
+
+
+def test_backups_are_listed_by_the_run_that_made_them(home_assistant):
+    preview = run_to_its_end(home_assistant, "preview_remap", statistic_id=DIAL, table=DOUBLE)[-1]
+    name = run_to_its_end(home_assistant, "write", preview=preview["id"])[-1]["result"]["backup"]
+
+    def newest(count=2):
+        return command(home_assistant, "backups", count=count)["result"]["backups"]
+
+    assert [(file["name"], file["made_by"], file["undone"]) for file in newest(1)] == [(name, "remap", False)]
+    run_to_its_end(home_assistant, "undo", backup=name)
+    exported = run_to_its_end(home_assistant, "export", statistic_id=DIAL, start=HOURS[2].isoformat())[-1]["result"]
+
+    export, remap = newest()
+    assert (remap["name"], remap["made_by"], remap["undone"]) == (name, "remap", True)
+    assert (export["name"], export["made_by"]) == (exported["backup"], None)
+    [counts] = export["statistics"]
+    assert (counts["statistic_id"], counts["hours"]) == (DIAL, 46)
+
+
+def test_a_file_that_isnt_a_backup_is_listed_with_the_reason(home_assistant):
+    folder = Path(command(home_assistant, "backups", count=1)["result"]["folder"])
+    folder.mkdir(exist_ok=True)
+    stray = folder / "stray.json"
+    stray.write_text("[1]")
+    try:
+        [file] = command(home_assistant, "backups", count=1)["result"]["backups"]
+    finally:
+        stray.unlink()
+    assert (file["name"], file["statistics"], "isn't a backup" in file["error"]) == ("stray.json", [], True)
+
+
 @pytest.mark.parametrize("name, fields", [
     ("subscribe", {}), ("definition", {"entity_id": HEAT}), ("preview", {"entity_id": HEAT}), ("write", {"preview": "1"}),
-    ("undo", {"backup": "backup.jsonl"}),
+    ("preview_remap", {"statistic_id": DIAL, "table": DOUBLE}), ("export", {"statistic_id": DIAL}),
+    ("undo", {"backup": "backup.jsonl"}), ("restore", {"backup": "backup.jsonl"}), ("backups", {"count": 1}),
 ])
 def test_only_administrators_can_use_the_page(home_assistant, name, fields):
     reply = command(home_assistant, name, home_assistant.user_token, **fields)
@@ -254,6 +342,8 @@ def page(home_assistant, browser):
 
 
 def choose_sensor(page, name):
+    # The page opens at the tab of the last run
+    page.get_by_role("tab", name="Recalculate").click()
     page.locator("ha-entity-picker").first.click()
     page.page.get_by_text(name, exact=True).last.click()
 
@@ -289,6 +379,20 @@ def test_a_total_whose_running_total_alone_is_wrong_shows_a_difference(page):
     expect(page.locator(".difference")).to_have_text([
         "No difference in 48 hours.", "47 of 48 hours differ, by up to 47 kWh.",
     ])
+
+
+def test_both_lines_of_a_chart_show_where_they_cross(page):
+    choose_sensor(page, "Heat output")
+    preview(page, "Heat output")
+    lines, theme = page.locator("ha-chart-base").evaluate("""(chart) => {
+        const theme = getComputedStyle(chart);
+        return [
+            chart.data.map(({ name, color, lineStyle }) => [name, color, lineStyle.opacity]),
+            ["--primary-color", "--accent-color"].map((name) => theme.getPropertyValue(name).trim()),
+        ];
+    }""")
+    assert lines == [["Recorded", theme[0], 0.5], ["Recalculated", theme[1], 0.5]]
+    assert theme[0] != theme[1]
 
 
 def test_hours_that_would_be_cleared_count_as_differences(page):
@@ -347,3 +451,134 @@ def choose_date(page, date):
     calendar.get_by_text("OK", exact=True).click()
     # It takes the focus back until it has closed
     expect(calendar.locator("calendar-month")).to_be_hidden()
+
+
+def choose_statistic(page, name, picker=0):
+    page.locator("ha-statistic-picker").nth(picker).click()
+    options = page.page.locator("ha-picker-combo-box")
+    options.get_by_text(name, exact=True).last.click()
+    # It takes the focus back until it has closed
+    expect(options).to_have_count(0)
+
+
+def fill_table(page, *values):
+    for field, value in zip(page.locator("#table input").all(), values, strict=True):
+        field.fill(str(value))
+
+
+def test_totals_that_follow_a_sensor_are_added_on_the_page(home_assistant, page):
+    choose_sensor(page, "Heat supplied")
+    page.get_by_text("All history, up to now").click()
+    page.get_by_text("Add a utility meter").click()
+    choose_statistic(page, "Heat supplied daily")
+    page.get_by_text("Add an energy cost").click()
+    choose_statistic(page, "Heat supplied cost", picker=1)
+
+    # Neither the reset nor the kind of price can be cleared
+    expect(page.locator("ha-selector-select").get_by_role("button", name="Clear")).to_have_count(0)
+
+    page.locator("#preview").click()
+    expect(page.get_by_text("Give a price for Heat supplied cost.")).to_be_visible()
+
+    page.locator("ha-selector-number input").fill("0.5")
+    preview(page, "Heat supplied")
+    expect(page.locator("td:first-child")).to_have_text(["Heat supplied", "Heat supplied daily", "Heat supplied cost"])
+    expect(page.locator("td:last-child")).to_have_text(["shifted by 47", "shifted by 47", "shifted by 23.5"])
+
+
+def test_a_sensor_is_remapped_and_undone_on_the_page(home_assistant, page):
+    page.get_by_role("tab", name="Remap").click()
+    choose_statistic(page, "Dial")
+    page.locator("#preview").click()
+    expect(page.get_by_text("The table needs at least two rows")).to_be_visible()
+
+    fill_table(page, 40, 80, 0, 0)
+    preview(page, "Dial")
+    expect(page.get_by_text("21 values outside the table would be set to the new value of the table's nearest row.")).to_be_visible()
+    page.locator("#write").click()
+    expect(page.get_by_text("Write to history: convert 48 hours?")).to_be_visible()
+    page.locator("#confirm").click()
+    expect(page.get_by_text("The history of Dial is written.")).to_be_visible()
+    assert hourly_means(home_assistant, DIAL)[10] == pytest.approx(20)
+
+    page.page.reload()
+    expect(page.get_by_role("tab", name="Remap")).to_have_attribute("aria-selected", "true")
+    page.locator("#undo").click()
+    expect(page.get_by_text("Undone: the history is back as it was.")).to_be_visible()
+    assert hourly_means(home_assistant, DIAL) == TURNS
+
+
+def paste_table(page, copied):
+    page.get_by_role("tab", name="Remap").click()
+    page.locator("#table input").first.evaluate("""(field, text) => {
+        const clipboardData = new DataTransfer();
+        clipboardData.setData("text", text);
+        field.dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, composed: true, cancelable: true }));
+    }""", copied)
+
+
+@pytest.mark.parametrize("copied, values", [
+    ("Old\tNew\n0\t0,5\n20\t30\n", ["0", "0.5", "20", "30"]),
+    ("old,new\n0,0.5\n20,30", ["0", "0.5", "20", "30"]),
+    ("-1,000\t2,500\n1,234.5\t1,234,567", ["-1000", "2500", "1234.5", "1234567"]),
+    ("0,125\t1.234,5\n1 000,5\t1.234.567", ["0.125", "1234.5", "1000.5", "1234567"]),
+])
+def test_a_table_can_be_pasted(page, copied, values):
+    paste_table(page, copied)
+    expect(page.locator("#table input").last).to_have_value(values[-1])
+    assert [field.input_value() for field in page.locator("#table input").all()] == values
+    expect(page.get_by_text("Left out of what you pasted")).to_have_count(0)
+
+
+def test_pasted_lines_without_two_numbers_are_named(page):
+    paste_table(page, "Old\tNew\n0\t0\n5\tunknown\n1,23.4\t6\n40\t80\n")
+    expect(page.get_by_text("Left out of what you pasted")).to_contain_text("5 unknown; 1,23.4 6")
+    expect(page.locator("#table input")).to_have_count(4)
+
+    page.locator("ha-alert").get_by_role("button").click()
+    expect(page.get_by_text("Left out of what you pasted")).to_have_count(0)
+
+
+def test_a_preview_followed_by_a_run_in_another_tab_cant_be_written(page):
+    choose_sensor(page, "Heat output")
+    preview(page, "Heat output")
+    page.get_by_role("tab", name="Remap").click()
+    choose_statistic(page, "Dial")
+    fill_table(page, 0, 0, 40, 80)
+    preview(page, "Dial")
+
+    page.get_by_role("tab", name="Recalculate").click()
+    expect(page.get_by_text("Another run has been made since this preview.")).to_be_visible()
+    expect(page.locator("#write")).to_have_count(0)
+
+
+def test_a_sensor_is_exported_and_restored_on_the_page(home_assistant, page):
+    page.get_by_role("tab", name="Backups").click()
+    choose_statistic(page, "Dial")
+    page.locator("#export").click()
+    expect(page.get_by_text("Exported as sensor.dial_")).to_be_visible()
+    newest = page.locator("table").last.locator("tr").nth(1)
+    expect(newest).to_contain_text("Dial")
+    expect(newest).to_contain_text("Export or restore")
+
+    preview_run = run_to_its_end(home_assistant, "preview_remap", statistic_id=DIAL, table=DOUBLE)[-1]
+    run_to_its_end(home_assistant, "write", preview=preview_run["id"])
+    expect(newest).to_contain_text("Remap")
+    page.locator("table").last.locator("tr").nth(2).get_by_text("Restore").last.click()
+    expect(page.get_by_text("Restore Dial?")).to_be_visible()
+    page.locator("#confirm").click()
+    expect(page.get_by_text("What was there before is saved as")).to_be_visible()
+    assert hourly_means(home_assistant, DIAL) == TURNS
+
+
+def test_a_run_is_undone_from_the_backups(home_assistant, page):
+    preview_run = run_to_its_end(home_assistant, "preview", entity_id=HEAT)[-1]
+    run_to_its_end(home_assistant, "write", preview=preview_run["id"])
+    page.get_by_role("tab", name="Backups").click()
+    newest = page.locator("table").last.locator("tr").nth(1)
+    expect(newest).to_contain_text("Rewrite")
+    newest.get_by_text("Undo", exact=True).click()
+    expect(page.get_by_text("Undo the rewrite of Heat output?")).to_be_visible()
+    page.locator("#confirm").click()
+    expect(newest).to_contain_text("Rewrite, undone")
+    assert hourly_means(home_assistant) == pytest.approx(RECORDED)

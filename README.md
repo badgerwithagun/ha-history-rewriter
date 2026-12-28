@@ -35,6 +35,7 @@ ha-history-rewriter comes in two parts:
   - [ha-history-rewriter undo](#ha-history-rewriter-undo)
 - [Home Assistant Integration](#home-assistant-integration)
   - [Fix a sensor from the sidebar](#fix-a-sensor-from-the-sidebar)
+  - [Remap and restore from the sidebar](#remap-and-restore-from-the-sidebar)
   - [Backtest from Home Assistant](#backtest-from-home-assistant)
   - [Rewrite from Home Assistant](#rewrite-from-home-assistant)
   - [Remap from Home Assistant](#remap-from-home-assistant)
@@ -444,7 +445,7 @@ To install it by hand, copy it into Home Assistant's config folder and restart H
 cp -rL custom_components/history_rewriter /config/custom_components/
 ```
 
-Administrators then have a **History Rewriter** page in the sidebar, for fixing the history of a template sensor. Everything else is done by actions, which run from Developer tools, scripts or automations, also for administrators only:
+Administrators then have a **History Rewriter** page in the sidebar, which can fix a template sensor's history, convert a sensor's old values, and undo, export and restore. The same can be done by actions, which run from Developer tools, scripts or automations, also for administrators only:
 
 | Action | What it does | Changes history |
 |---|---|---|
@@ -466,10 +467,19 @@ When you have changed a template sensor, its history still shows what the old de
 - **Definition:** the one saved in your configuration, so a YAML edit counts before you reload it. **Try a different one** lets you edit a copy, which doesn't change the sensor.
 - **Period:** all of the sensor's history up to now, or part of it, from one hour to another.
 - **Values to hold:** if the definition reads an entity that no longer exists, the page asks for the value to use. With **Try a different one**, you can also hold any other entity at a value for the whole period.
+- **Totals that follow:** for a sensor that is a total, you can add its utility meters and energy costs, which are recalculated with it. Give each meter's reset and each cost's price, which is fixed or from a sensor.
 - **Leaving the page:** a run goes on without it. The page shows the latest run when you come back, until Home Assistant restarts.
 - **Writing** recalculates first, so it takes as long as the preview, and includes hours recorded since.
 
-The page doesn't yet update utility meters or energy costs that follow the sensor, and doesn't remap or restore. Use the actions below for those.
+## Remap and restore from the sidebar
+
+The **Remap** tab converts a sensor's recorded values when its formula was wrong, as [Remap](#remap) describes:
+
+1. Pick the sensor, and enter some old values with the new value for each. You can paste two columns from a spreadsheet.
+2. Add the totals that count its changes, if it has any.
+3. Press **Preview**, which shows how much would be converted and how many values are outside the table. Then write it, or undo it, as above.
+
+The **Backups** tab lists the backups in the folder, newest first. **Undo** puts back what a rewrite or remap replaced. **Restore** puts back an export, and first saves what is there now as another backup. The tab also exports a sensor's history.
 
 ## Backtest from Home Assistant
 

@@ -1,19 +1,14 @@
 """The actions, for administrators only."""
 
-from datetime import datetime
-
 import voluptuous as vol
 from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.service import async_register_admin_service
-from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
-from .ha_history_rewriter.remap import RemapWrite
 from .ha_history_rewriter.rewrite import CYCLES
-from .recorder_runs import async_read, async_write, write_refusal
 from .reports import Reports
-from .runs import async_rewrite, async_undo, backup_counts, loaded_entry, replay_request, run_folder
+from .runs import async_export, async_remap, async_restore, async_rewrite, async_undo, loaded_entry, replay_request
 
 REPLAY_FIELDS = {
     vol.Required("entity_id"): cv.entity_domain("sensor"),
@@ -62,43 +57,16 @@ def async_register_actions(hass: HomeAssistant, reports: Reports):
         return outcome | _replay_response(result)
 
     async def remap(call: ServiceCall) -> ServiceResponse:
-        entry = loaded_entry(hass)
-        folder = run_folder(hass, entry)
-        statistic_id = call.data["statistic_id"]
-        request = (call.data["table"], statistic_id, *_period(call), call.data["sums"])
-        with entry.runtime_data.only_run(f"A remap of {statistic_id}"):
-            if call.data["write"]:
-                backup, result = await async_write(hass, folder, lambda runs: runs.remap(*request))
-                outcome = {"written": True, "backup": backup}
-            else:
-                result = await async_read(hass, folder, lambda runs: runs.preview_remap(*request))
-                refusal = write_refusal(hass)
-                outcome = {"written": False, "refusals": [refusal] if refusal else []}
-        return outcome | {
-            "hourly_end": result.hourly_end.isoformat(),
-            "recent_end": result.cutoff.isoformat(),
-            "statistics": [_remap_counts(write) for write in result.writes],
-        }
+        return await async_remap(hass, **call.data)
 
     async def undo(call: ServiceCall) -> ServiceResponse:
         return await async_undo(hass, call.data["backup"])
 
     async def export(call: ServiceCall) -> ServiceResponse:
-        entry = loaded_entry(hass)
-        statistic_id = call.data["statistic_id"]
-        start, end = _period(call)
-        with entry.runtime_data.only_run(f"An export of {statistic_id}"):
-            name, backup = await async_read(
-                hass, run_folder(hass, entry), lambda runs: runs.export(statistic_id, start, end)
-            )
-        return {"backup": name, "exported": backup_counts(backup)}
+        return await async_export(hass, **call.data)
 
     async def restore(call: ServiceCall) -> ServiceResponse:
-        entry = loaded_entry(hass)
-        name = call.data["backup"]
-        with entry.runtime_data.only_run(f"A restore of {name}"):
-            replaced, backups = await async_write(hass, run_folder(hass, entry), lambda runs: runs.restore(name))
-        return {"replaced": replaced, "restored": [backup_counts(backup) for backup in backups]}
+        return await async_restore(hass, call.data["backup"])
 
     def _replay_response(result: dict) -> dict:
         summary = result["summary"]
@@ -122,23 +90,8 @@ def async_register_actions(hass: HomeAssistant, reports: Reports):
         )
 
 
-def _period(call: ServiceCall) -> tuple[datetime | None, datetime | None]:
-    return tuple(dt_util.as_utc(at) if (at := call.data.get(name)) else None for name in ("start", "end"))
-
-
 def _replay_request(hass: HomeAssistant, call: ServiceCall, action: str) -> dict:
     options = {name: call.data.get(name) for name in ("template", "start", "end", "settings")}
     return replay_request(
         hass, action, call.data["entity_id"], **options, statistics_only=call.data["statistics_only"], from_action=True
     )
-
-
-def _remap_counts(write: RemapWrite) -> dict:
-    return {
-        "statistic_id": write.statistic_id,
-        "hours": write.hours,
-        "five_minute_rows": write.five_minute_rows,
-        "states": write.states,
-        "values_outside_table": write.outside_table,
-        "later_sums_shifted_by": write.sum_change,
-    }
