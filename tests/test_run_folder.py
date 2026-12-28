@@ -275,6 +275,30 @@ def test_states_are_restored_without_links_to_what_has_been_purged_since(runs, d
     assert (state["state"], state["old_state_id"], state["attributes_id"]) == ("2.1", None, None)
 
 
+def test_what_a_restored_run_to_now_replaced_can_be_restored(runs, database):
+    name, _ = runs.rewrite(plan_to_ten_past_eleven())
+    rewritten = contents(database)
+
+    replaced, _ = runs.restore(name)
+    assert contents(database) != rewritten
+    runs.restore(replaced)
+
+    states, five_minute_rows, hours = contents(database)
+    assert (states, five_minute_rows, hours) == (*rewritten[:2], pytest.approx(rewritten[2]))
+
+
+def test_a_statistic_renamed_after_a_crash_doesnt_block_other_runs(runs, database, tmp_path):
+    exported, _ = runs.export("sensor.other", NINE, ELEVEN)
+    runs.rewrite(plan_to_ten_past_eleven())
+    die_around_the_commit(tmp_path)
+    with sqlite3.connect(database) as connection:
+        connection.execute("update statistics_meta set statistic_id = 'sensor.renamed' where statistic_id = ?", (ENERGY,))
+
+    runs.restore(exported)
+
+    assert logged_actions(tmp_path)[:2] == ["committing", "outcome_unknown"]
+
+
 def test_history_moved_from_another_sensor_is_restored_without_that_sensors_states(runs, database, tmp_path):
     exported, _ = runs.export(ENERGY, NINE, ELEVEN)
     moved = tmp_path / "runs" / "moved.jsonl"

@@ -13,7 +13,7 @@ from .ha_history_rewriter.backup import (
     PendingLog, UnreadableFileError, append_to_log, export_statistic, read_backups, read_log, restore, write_backup,
 )
 from .ha_history_rewriter.reader import UnknownStatisticError, first_hour
-from .ha_history_rewriter.recorder import RecorderTables, Snapshot
+from .ha_history_rewriter.recorder import RecorderError, RecorderTables, Snapshot
 from .ha_history_rewriter.rewrite import (
     COMPILED_AFTER, RewriteError, RewritePlan, StatisticWrite, apply_rewrite, preview_rewrite, undo,
 )
@@ -79,7 +79,12 @@ class RunFolder:
                     if not _holds_own_states(backup, writer.tables):
                         # Moved from another sensor: the states and 5-minute rows are still that one's
                         backup.pop("recorder", None)
-                    write_backup(export_statistic(writer, backup["statistic_id"], start, end, writer.tables), stream)
+                    replaces = export_statistic(writer, backup["statistic_id"], start, end, writer.tables)
+                    if "recorder" in backup:
+                        # A run to now's backup holds 5-minute rows and states past the period's last hour
+                        recent_end = max(end, datetime.fromisoformat(backup["recorder"]["end"]))
+                        replaces["recorder"] = writer.tables.snapshot(backup["statistic_id"], start, recent_end).to_json()
+                    write_backup(replaces, stream)
                     restore(writer, backup, log, with_recent="recorder" in backup)
                 os.fsync(stream.fileno())
         return replaced, backups
@@ -130,7 +135,7 @@ class RunFolder:
             return
         try:
             held = [_holds(writer, backup) for backup in self._backups(last["file"])]
-        except (RewriteError, UnreadableFileError):
+        except (RewriteError, RecorderError, UnknownStatisticError, UnreadableFileError):
             held = [None]
         holds_backups = False if False in held else None if None in held else True
         if holds_backups is None:
