@@ -98,7 +98,7 @@ def _plan_rewrite(pipe: Pipe, request: dict) -> dict:
     ]
     plan = plan_rewrite(pipe, template, start, end if request["end"] else None, derived=derived, **options)
     return {
-        "summary": plan.backtest.summary, "report": plan.backtest.html_report(), "chart": plan.backtest.chart_lines(),
+        "summary": plan.backtest.summary, "report": plan.backtest.html_report(), "charts": plan.backtest.charts(),
         "unit": pipe.get_statistics_metadata(plan.target.statistic_id)["statistics_unit_of_measurement"],
         "plan": plan_to_json(plan),
     }

@@ -79,9 +79,10 @@ class RealHomeAssistant:
             {"start": hour, "mean": mean, "min": mean, "max": mean} for hour, mean in means.items()
         ])
 
-    def add_total(self, statistic_id: str, unit: str, sums: dict[datetime, float]):
+    def add_total(self, statistic_id: str, unit: str, sums: dict[datetime, float], states: list[float] | None = None):
         self._import(statistic_id, unit, 0, [
-            {"start": hour, "state": total, "sum": total} for hour, total in sums.items()
+            {"start": hour, "state": state, "sum": total}
+            for (hour, total), state in zip(sums.items(), states or sums.values())
         ])
 
     def _import(self, statistic_id: str, unit: str, mean_type: int, rows: list[dict]):

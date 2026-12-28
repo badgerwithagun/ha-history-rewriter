@@ -2,6 +2,7 @@
 
 import json
 import os
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -22,6 +23,16 @@ template:
         state: |
           {% set rise = states('sensor.flow_temperature') | float - 20 %}
           {{ rise * 14 }}
+      - name: Heat supplied
+        unique_id: heat_supplied
+        unit_of_measurement: kWh
+        state_class: total_increasing
+        state: "{{ states('sensor.heat_meter') | float }}"
+      - name: Warm flow
+        unique_id: warm_flow
+        state_class: measurement
+        state: "{{ states('sensor.flow_temperature') | float }}"
+        availability: "{{ states('sensor.flow_temperature') | float >= 48 }}"
       - name: Orphan
         unique_id: orphan
         state_class: measurement
@@ -52,6 +63,10 @@ def home_assistant(tmp_path_factory):
         home_assistant.add_statistic("sensor.flow_temperature", "°C", {hour: 30.0 + i for i, hour in enumerate(HOURS)})
         home_assistant.add_statistic(HEAT, "W", dict(zip(HOURS, RECORDED)))
         home_assistant.add_statistic(ORPHAN, "W", {hour: 1.0 for hour in HOURS})
+        meter = [float(i) for i in range(len(HOURS))]
+        home_assistant.add_total("sensor.heat_meter", "kWh", dict(zip(HOURS, meter)))
+        home_assistant.add_total("sensor.heat_supplied", "kWh", dict.fromkeys(HOURS, 0.0), states=meter)
+        home_assistant.add_statistic("sensor.warm_flow", "°C", {hour: 30.0 + i for i, hour in enumerate(HOURS)})
         home_assistant.run(set_up_template_sensors(home_assistant.hass))
         path = "/api/config/config_entries/flow"
         _, form = home_assistant.request(path, {"handler": "history_rewriter"}, home_assistant.admin_token)
@@ -64,6 +79,7 @@ async def set_up_template_sensors(hass):
     from homeassistant.setup import async_setup_component
 
     hass.states.async_set("sensor.flow_temperature", "50")
+    hass.states.async_set("sensor.heat_meter", "48")
     assert await async_setup_component(hass, "template", yaml.safe_load(TEMPLATES))
     await hass.async_block_till_done()
     registry = entity_registry.async_get(hass)
@@ -91,6 +107,16 @@ def run_to_its_end(home_assistant, name, **fields) -> list[dict]:
         return states
 
 
+@contextmanager
+def configuration(home_assistant, text):
+    path = Path(home_assistant.hass.config.config_dir, "configuration.yaml")
+    path.write_text(text)
+    try:
+        yield
+    finally:
+        path.write_text(TEMPLATES)
+
+
 def wait_until_idle(home_assistant):
     with home_assistant.websocket() as connection:
         connection.send(json.dumps({"id": 1, "type": "history_rewriter/subscribe"}))
@@ -111,7 +137,7 @@ def test_a_preview_is_written_then_undone(home_assistant):
     *running, preview = run_to_its_end(home_assistant, "preview", entity_id=HEAT)
     assert {state["status"] for state in running} == {"running"}
     assert preview["result"]["unit"] == "W"
-    assert preview["result"]["chart"] == [
+    assert preview["result"]["charts"]["mean"] == [
         [hour.timestamp(), pytest.approx(old), pytest.approx(new)]
         for hour, old, new in zip(HOURS, RECORDED, RECALCULATED)
     ]
@@ -133,12 +159,8 @@ def test_only_the_latest_preview_can_be_written(home_assistant):
 
 def test_a_definition_changed_since_the_preview_isnt_written(home_assistant):
     preview = run_to_its_end(home_assistant, "preview", entity_id=HEAT)[-1]
-    configuration = Path(home_assistant.hass.config.config_dir, "configuration.yaml")
-    configuration.write_text(TEMPLATES.replace("rise * 14", "rise * 15"))
-    try:
+    with configuration(home_assistant, TEMPLATES.replace("rise * 14", "rise * 15")):
         reply = command(home_assistant, "write", preview=preview["id"])
-    finally:
-        configuration.write_text(TEMPLATES)
     assert "has changed since the preview" in reply["error"]["message"]
     assert hourly_means(home_assistant) == pytest.approx(RECORDED)
 
@@ -162,7 +184,19 @@ def test_one_of_two_runs_started_together_is_refused(home_assistant):
 def test_a_definition_with_a_fixed_state_can_be_previewed(home_assistant):
     template = yaml.safe_dump([{"sensor": [{"name": "Heat output", "state": "5"}]}])
     preview = run_to_its_end(home_assistant, "preview", entity_id=HEAT, template=template)[-1]
-    assert {new for _, _, new in preview["result"]["chart"]} == {5}
+    assert {new for _, _, new in preview["result"]["charts"]["mean"]} == {5}
+
+
+@pytest.mark.parametrize("name", ["definition", "preview"])
+def test_a_syntax_error_in_the_configuration_is_shown(home_assistant, name):
+    with configuration(home_assistant, "template: [\n"):
+        reply = command(home_assistant, name, entity_id=HEAT)
+    assert "configuration.yaml" in reply["error"]["message"]
+
+
+def test_an_emptied_definition_is_refused(home_assistant):
+    reply = command(home_assistant, "preview", entity_id=HEAT, template="\n")
+    assert reply["error"]["message"] == "The definition to try is empty"
 
 
 def test_the_definition_is_given_as_it_can_be_edited(home_assistant):
@@ -179,7 +213,7 @@ def test_inputs_without_a_value_are_named(home_assistant):
     assert (failed["status"], failed["missing_inputs"]) == ("failed", ["input_number.removed"])
 
     held = run_to_its_end(home_assistant, "preview", entity_id=ORPHAN, settings={"input_number.removed": "2"})[-1]
-    assert held["result"]["chart"][0][2] == pytest.approx(60)
+    assert held["result"]["charts"]["mean"][0][2] == pytest.approx(60)
 
 
 @pytest.mark.parametrize("name, fields", [
@@ -228,7 +262,7 @@ def test_a_changed_sensors_history_is_fixed_and_undone_on_the_page(home_assistan
     choose_sensor(page, "Heat output")
     expect(page.locator("#definition")).to_contain_text("{{ rise * 14 }}")
     page.locator("#preview").click()
-    expect(page.locator("#difference")).to_have_text("30 of 48 hours differ, by up to 156 W.")
+    expect(page.locator(".difference")).to_have_text("30 of 48 hours differ, by up to 156 W.")
     expect(page.locator("ha-chart-base canvas").first).to_be_visible()
 
     page.locator("#write").click()
@@ -243,13 +277,29 @@ def test_a_changed_sensors_history_is_fixed_and_undone_on_the_page(home_assistan
     assert hourly_means(home_assistant) == pytest.approx(RECORDED)
 
 
+def test_a_total_whose_running_total_alone_is_wrong_shows_a_difference(page):
+    choose_sensor(page, "Heat supplied")
+    page.locator("#preview").click()
+    expect(page.locator(".difference")).to_have_text([
+        "No difference in 48 hours.", "47 of 48 hours differ, by up to 47 kWh.",
+    ])
+
+
+def test_hours_that_would_be_cleared_count_as_differences(page):
+    choose_sensor(page, "Warm flow")
+    page.locator("#preview").click()
+    expect(page.locator(".difference")).to_have_text(
+        "18 of 48 hours differ. Recorded but not recalculated: 18 hours."
+    )
+
+
 def test_the_page_asks_for_a_missing_inputs_value(page):
     choose_sensor(page, "Orphan")
     page.locator("#preview").click()
     expect(page.get_by_text("which Home Assistant has no value for")).to_be_visible()
     page.locator("ha-selector-text input").fill("2")
     page.locator("#preview").click()
-    expect(page.locator("#difference")).to_contain_text("48 of 48 hours differ")
+    expect(page.locator(".difference")).to_contain_text("48 of 48 hours differ")
 
     choose_sensor(page, "Heat output")
     expect(page.locator("#definition")).to_contain_text("{{ rise * 14 }}")
@@ -277,7 +327,7 @@ def test_part_of_the_history_can_be_written(page):
     hour_field.press("Tab")
     expect(hour_field).to_have_value(str(start.hour))
     page.locator("#preview").click()
-    expect(page.locator("#difference")).to_have_text("No difference in 1 hour.")
+    expect(page.locator(".difference")).to_have_text("No difference in 1 hour.")
     expect(page.locator("#write")).to_be_visible()
 
 

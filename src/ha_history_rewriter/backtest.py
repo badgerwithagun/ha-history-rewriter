@@ -63,13 +63,16 @@ class BacktestResult:
         writer.writeheader()
         writer.writerows(self.comparison)
 
-    def chart_lines(self) -> list[list]:
-        """What the report charts: each hour's start in seconds, its old value and its new one."""
-        field = self.fields[0]
-        return [
-            [datetime.fromisoformat(row["start"]).timestamp(), row[f"old_{field}"], row[f"new_{field}"]]
-            for row in self.comparison
-        ]
+    def charts(self) -> dict[str, list[list]]:
+        """For a measurement's mean, or a total's state and sum: each hour's start in seconds, old value and new one."""
+        charted = [name for name in self.fields if name not in ("min", "max")]
+        return {
+            name: [
+                [datetime.fromisoformat(row["start"]).timestamp(), row[f"old_{name}"], row[f"new_{name}"]]
+                for row in self.comparison
+            ]
+            for name in charted
+        }
 
     def html_report(self) -> str:
         """A chart of old and new, with the summary."""

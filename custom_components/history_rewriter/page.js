@@ -3,6 +3,7 @@ const HOME_ASSISTANT_ELEMENTS = [
   "ha-alert", "ha-button", "ha-card", "ha-chart-base", "ha-code-editor", "ha-menu-button", "ha-selector",
 ];
 const ELEMENTS_TIMEOUT = 10000;
+const FIELD_HEADINGS = { state: "State", sum: "Running total, which the Energy dashboard reads" };
 
 const STYLE = `
   :host { display: block; min-height: 100vh; background: var(--primary-background-color);
@@ -386,28 +387,40 @@ class HistoryRewriterPage extends HTMLElement {
     ];
   }
 
-  #comparisonOf({ chart, summary, unit }, oldName = "Recorded", newName = "Recalculated") {
-    const both = chart.filter(([, recorded, recalculated]) => recorded !== null && recalculated !== null);
-    const differs = ([, recorded, recalculated]) =>
-      Math.abs(recorded - recalculated) > 1e-6 * Math.max(1, Math.abs(recorded), Math.abs(recalculated));
-    const changed = both.filter(differs);
-    const largest = changed.reduce((most, [, old, recalculated]) => Math.max(most, Math.abs(old - recalculated)), 0);
-    const amount = `${Number(largest.toPrecision(4)).toLocaleString(undefined, { maximumSignificantDigits: 4 })}` +
-      (unit ? ` ${unit}` : "");
+  #comparisonOf({ charts, summary, unit }, oldName = "Recorded", newName = "Recalculated") {
     return [
-      this.#chartOf(chart, unit, oldName, newName),
-      element("div", { id: "difference" }, changed.length
-        ? `${changed.length.toLocaleString()} of ${counted(both.length, "hour")} differ, by up to ${amount}.`
-        : `No difference in ${counted(both.length, "hour")}.`),
+      ...Object.entries(charts).flatMap(([field, rows]) => [
+        ...(FIELD_HEADINGS[field] ? [element("h2", {}, FIELD_HEADINGS[field])] : []),
+        this.#chartOf(rows, unit, oldName, newName),
+        element("div", { className: "difference" }, this.#differenceIn(rows, unit)),
+      ]),
       ...summary.warnings.map((warning) => alertOf("warning", warning)),
     ];
   }
 
-  #chartOf(chart, unit, oldName, newName) {
+  #differenceIn(rows, unit) {
+    const removed = rows.filter(([, recorded, recalculated]) => recorded !== null && recalculated === null).length;
+    const added = rows.filter(([, recorded, recalculated]) => recorded === null && recalculated !== null).length;
+    const both = rows.filter(([, recorded, recalculated]) => recorded !== null && recalculated !== null);
+    const changed = both.filter(([, recorded, recalculated]) =>
+      Math.abs(recorded - recalculated) > 1e-6 * Math.max(1, Math.abs(recorded), Math.abs(recalculated)));
+    const largest = changed.reduce((most, [, old, recalculated]) => Math.max(most, Math.abs(old - recalculated)), 0);
+    const amount = largest.toLocaleString(undefined, { maximumSignificantDigits: 4 }) + (unit ? ` ${unit}` : "");
+    const differing = changed.length + removed + added;
+    const compared = counted(both.length + removed + added, "hour");
+    return [
+      differing ? `${differing.toLocaleString()} of ${compared} differ` : `No difference in ${compared}`,
+      changed.length ? `, by up to ${amount}.` : ".",
+      removed ? ` Recorded but not recalculated: ${counted(removed, "hour")}.` : "",
+      added ? ` Recalculated but not recorded: ${counted(added, "hour")}.` : "",
+    ].join("");
+  }
+
+  #chartOf(rows, unit, oldName, newName) {
     const colour = (name) => getComputedStyle(this).getPropertyValue(name).trim();
     const line = (name, column, color) => ({
-      type: "line", id: name, name, color, showSymbol: chart.length === 1, sampling: "lttb", lineStyle: { width: 1.5 },
-      data: chart.map((row) => [row[0] * 1000, row[column]]),
+      type: "line", id: name, name, color, showSymbol: rows.length === 1, sampling: "lttb", lineStyle: { width: 1.5 },
+      data: rows.map((row) => [row[0] * 1000, row[column]]),
     });
     return element("ha-chart-base", {
       hass: this.#hass,

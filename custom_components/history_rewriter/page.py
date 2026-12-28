@@ -9,6 +9,7 @@ from typing import Any
 from uuid import uuid4
 
 import voluptuous as vol
+import yaml
 from homeassistant.components import frontend, panel_custom, websocket_api
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.core import HomeAssistant, callback
@@ -116,7 +117,7 @@ def _register_commands(hass: HomeAssistant, page_runs: PageRuns):
             async def answer(_hass: HomeAssistant, connection: websocket_api.ActiveConnection, message: dict):
                 try:
                     connection.send_result(message["id"], await handler(message))
-                except (HomeAssistantError, BacktestError) as error:
+                except (HomeAssistantError, BacktestError, yaml.YAMLError, OSError) as error:
                     connection.send_error(message["id"], "refused", str(error))
 
             websocket_api.async_register_command(hass, answer)
@@ -140,9 +141,13 @@ def _register_commands(hass: HomeAssistant, page_runs: PageRuns):
 
     async def async_definition(inputs: dict) -> str:
         """The one to try, or else the one saved now."""
-        return inputs.get("template") or await hass.async_add_executor_job(
-            find_template, Path(hass.config.config_dir), inputs["entity_id"]
-        )
+        if "template" not in inputs:
+            return await hass.async_add_executor_job(
+                find_template, Path(hass.config.config_dir), inputs["entity_id"]
+            )
+        if not inputs["template"].strip():
+            raise HomeAssistantError("The definition to try is empty")
+        return inputs["template"]
 
     def start_rewrite(kind: str, inputs: dict, template: str):
         async def rewrite(on_progress: Callable[[int, int], None]) -> dict:
@@ -150,7 +155,7 @@ def _register_commands(hass: HomeAssistant, page_runs: PageRuns):
             outcome, replay = await async_rewrite(
                 hass, request | {"utility_meters": {}, "energy_costs": {}}, kind == "write", on_progress
             )
-            return outcome | {name: replay[name] for name in ("summary", "chart", "unit")}
+            return outcome | {name: replay[name] for name in ("summary", "charts", "unit")}
 
         page_runs.async_start(kind, {"inputs": inputs, "definition": template}, rewrite)
 
