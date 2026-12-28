@@ -9,9 +9,9 @@ from datetime import timedelta
 
 import pytest
 from sqlalchemy import create_engine, event
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import NullPool
+from sqlalchemy.pool import NullPool, StaticPool
 
 from history_rewriter.ha_history_rewriter.backup import UnreadableFileError, UnsupportedStatisticError
 from history_rewriter.ha_history_rewriter.rewrite import ReplayedStates, RewriteError, RewritePlan, StatisticPlan
@@ -302,6 +302,72 @@ def test_a_statistic_renamed_after_a_crash_doesnt_block_other_runs(runs, databas
     runs.restore(exported)
 
     assert logged_actions(tmp_path)[:2] == ["committing", "outcome_unknown"]
+
+
+def test_states_recorded_while_the_clock_stepped_back_are_restored_with_their_links(runs, database):
+    connection = sqlite3.connect(database)
+    connection.execute("update states set last_updated_ts = ? where state_id = 1", (HOURS[2].timestamp() + 60,))
+    connection.commit()
+    before = recorded(database)
+    exported, _ = runs.export(ENERGY, NINE, HOURS[2] + timedelta(hours=1))
+
+    runs.restore(exported)
+
+    assert recorded(database) == before
+
+
+def in_the_first_remaps_format(tmp_path, name):
+    path = tmp_path / "runs" / name
+    backup = json.loads(path.read_text())
+    saved = backup["recorder"]
+    backup["recorder"] = {
+        "statistic_id": saved["statistic_id"], "cutoff": saved["end"],
+        "states": [[state["state_id"], state["state"]] for state in saved["states"]],
+        "five_minute_rows": [[row[name] for name in ("id", "mean", "min", "max", "sum")] for row in saved["five_minute_rows"]],
+    }
+    path.write_text(json.dumps(backup))
+
+
+@pytest.fixture
+def first_format_backup(runs, database, tmp_path):
+    """Of history that has been changed since."""
+    name, _ = runs.export(ENERGY, NINE, HOURS[2] + timedelta(hours=1))
+    in_the_first_remaps_format(tmp_path, name)
+    with sqlite3.connect(database) as connection:
+        connection.execute("update states set state = '9'")
+        connection.execute("update statistics_short_term set sum = 9")
+    return name
+
+
+def test_a_backup_in_the_first_remaps_format_is_restored(first_format_backup, runs, database):
+    runs.restore(first_format_backup)
+
+    states, five_minute_rows, _ = contents(database)
+    assert [(state["state_id"], state["old_state_id"], state["state"]) for state in states] == [(1, None, "1.0"), (2, 1, "2.1")]
+    assert [total for *_, total in five_minute_rows] == [round(1.9 + i / 10, 9) for i in range(12)]
+
+
+def test_a_crash_while_restoring_the_first_remaps_format_doesnt_block_other_runs(first_format_backup, runs, tmp_path):
+    runs.restore(first_format_backup)
+    die_around_the_commit(tmp_path)
+
+    runs.restore(runs.export(ENERGY, NINE, TEN)[0])
+
+    assert logged_actions(tmp_path)[:2] == ["committing", "restore"]
+
+
+def test_a_write_kept_out_by_another_leaves_the_connection_as_it_was(database):
+    engine = create_engine(f"sqlite:///{database}", poolclass=StaticPool, connect_args={"timeout": 0})
+    with engine.connect() as connection:
+        connection.exec_driver_sql("pragma synchronous = normal")
+    other = sqlite3.connect(database)
+    other.execute("begin immediate")
+
+    with pytest.raises(OperationalError, match="locked"), RecorderSessions(sessionmaker(engine)).write():
+        pass
+
+    with engine.connect() as connection:
+        assert connection.exec_driver_sql("pragma synchronous").scalar() == 1
 
 
 def test_history_moved_from_another_sensor_is_restored_without_that_sensors_states(runs, database, tmp_path):

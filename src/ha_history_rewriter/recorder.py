@@ -206,16 +206,23 @@ class RecorderTables(ABC):
         """Without their links to states and attributes that have been purged."""
         # Those with an ID first, or one without could be given it
         ordered = sorted(states, key=lambda state: (state.get("state_id") is None, state["last_updated_ts"]))
-        present = _ids(STATES, states)
-        present |= self.rows_by_id(STATES, _values("old_state_id", states) - present).keys()
+        restored = _ids(STATES, states)
+        present = set(self.rows_by_id(STATES, _values("old_state_id", states) - restored))
         attributes = self.rows_by_id(STATE_ATTRIBUTES, _values("attributes_id", states)).keys()
-        self.insert_rows(STATES, [
-            state | {
-                name: state.get(name) if state.get(name) in kept else None
-                for name, kept in (("old_state_id", present), ("attributes_id", attributes))
+        rows, linked_later = [], []
+        for state in ordered:
+            old_state_id, attributes_id = state.get("old_state_id"), state.get("attributes_id")
+            row = state | {
+                "old_state_id": old_state_id if old_state_id in present else None,
+                "attributes_id": attributes_id if attributes_id in attributes else None,
             }
-            for state in ordered
-        ])
+            rows.append(row)
+            if old_state_id in restored - present:
+                # The clock stepped back between the two, so the older state has the later time
+                linked_later.append(row | {"old_state_id": old_state_id})
+            present.add(state.get("state_id"))
+        self.insert_rows(STATES, rows)
+        self.update_rows(STATES, linked_later)
 
     def _carry_sums_on(self, old_rows: list[dict], new_rows: list[dict], end: datetime) -> float:
         """Shifts the sums of the rows from end on by the change in the last row's sum, so they carry on from it.
@@ -302,6 +309,30 @@ def new_state(like: dict, state: str, at: datetime) -> dict:
     """A state recorded at at, with the metadata and attributes of the state like."""
     return {"metadata_id": like["metadata_id"], "attributes_id": like["attributes_id"], "origin_idx": like["origin_idx"],
             "state": state, "last_updated_ts": at.timestamp()}
+
+
+def saved_snapshot(tables: RecorderTables, backup: dict) -> Snapshot:
+    """What a backup holds of the recorder's database.
+
+    The first remaps saved only some columns, and only what they changed: the rest is as it is now.
+    """
+    saved = backup["recorder"]
+    if not is_first_format(saved):
+        return Snapshot.from_json(saved)
+    start, end = (datetime.fromisoformat(time) for time in (backup["period_start"], saved["cutoff"]))
+    snapshot = tables.snapshot(saved["statistic_id"], start, end)
+    values = {
+        row_id: {"mean": mean, "min": low, "max": high, "sum": total}
+        for row_id, mean, low, high, total in saved["five_minute_rows"]
+    }
+    states = {state_id: {"state": state} for state_id, state in saved["states"]}
+    snapshot.five_minute_rows = [row | values.get(row["id"], {}) for row in snapshot.five_minute_rows]
+    snapshot.states = [state | states.get(state["state_id"], {}) for state in snapshot.states]
+    return snapshot
+
+
+def is_first_format(saved: dict) -> bool:
+    return "start" not in saved
 
 
 def restore_first_format(tables: RecorderTables, saved: dict):
