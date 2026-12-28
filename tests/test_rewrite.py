@@ -2,6 +2,7 @@ import hashlib
 import json
 import re
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -179,6 +180,24 @@ def test_hours_the_replay_leaves_blank_are_cleared_so_the_period_holds_only_the_
     assert dry_run.cleared_hours == [utc(2026, 11, 27, 10)]
     assert stored_means(home_assistant, "sensor.distance_millimetres") == {9: 512.0, 11: 520.0}
     assert log_entries(tmp_path)[0]["cleared_hours"] == ["2026-11-27T10:00:00+00:00"]
+
+
+def test_hours_that_start_at_half_past_in_the_time_zone_are_rewritten(home_assistant, tmp_path):
+    home_assistant.add_statistic(measurement("sensor.distance", "m"), hourly(0.512, 0.514, 0.520))
+    home_assistant.add_statistic(measurement("sensor.distance_millimetres", "mm"), hourly(1.0, 2.0, 3.0))
+    india = ZoneInfo("Asia/Kolkata")
+
+    run_rewrite(
+        home_assistant, tmp_path, MILLIMETRES_TEMPLATE,
+        datetime(2026, 11, 27, 15, 30, tzinfo=india), datetime(2026, 11, 27, 16, 30, tzinfo=india), write=True,
+    )
+    assert stored_means(home_assistant, "sensor.distance_millimetres") == {9: 1.0, 10: 514.0, 11: 3.0}
+
+    with pytest.raises(RewriteError, match=r"start must be on the hour in UTC.* use .*T14:30:00\+05:30 or .*T15:30"):
+        run_rewrite(
+            home_assistant, tmp_path, MILLIMETRES_TEMPLATE,
+            datetime(2026, 11, 27, 15, tzinfo=india), datetime(2026, 11, 27, 16, 30, tzinfo=india),
+        )
 
 
 def test_a_period_ending_less_than_15_minutes_ago_is_cut_short_at_the_hour_before(home_assistant, tmp_path):

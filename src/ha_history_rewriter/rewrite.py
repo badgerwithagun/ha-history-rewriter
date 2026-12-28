@@ -204,6 +204,18 @@ class RewritePlan:
         return self.statistics[0]
 
 
+def on_the_hour(name: str, at: datetime, error: type[RewriteError] = RewriteError) -> datetime:
+    """The period's start or end in UTC, where statistics' hours start on the hour: in India they start at half past."""
+    hour = at.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    if hour != at:
+        before, after = (time.astimezone(at.tzinfo).isoformat() for time in (hour, hour + timedelta(hours=1)))
+        raise error(
+            f"The period's {name} must be on the hour in UTC, as statistics are hourly: "
+            f"use {before} or {after}, not {at.isoformat()}"
+        )
+    return hour
+
+
 def plan_rewrite(
     reader: HistoryReader,
     template: str,
@@ -241,9 +253,7 @@ def plan_rewrite(
         compiled = started - COMPILED_AFTER
         period_end = compiled.replace(minute=0, second=0, microsecond=0)
         states_until = datetime.fromtimestamp(compiled.timestamp() // 300 * 300, timezone.utc)
-    for name, at in (("start", period_start), ("end", period_end)):
-        if at != at.replace(minute=0, second=0, microsecond=0):
-            raise RewriteError(f"The period's {name} must be on the hour, as statistics are hourly, not {at}")
+    period_start, period_end = on_the_hour("start", period_start), on_the_hour("end", period_end)
     if states_until is None:
         latest_end = started - RECORDER_MARGIN
         period_end = min(period_end, latest_end.replace(minute=0, second=0, microsecond=0))

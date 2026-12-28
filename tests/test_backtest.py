@@ -608,6 +608,29 @@ def test_state_trigger_options_hourly_statistics_cannot_evaluate_are_refused(hom
         )
 
 
+@pytest.mark.parametrize("trigger, fired_at", [
+    # The hours run from 14:30 to 15:30 and 15:30 to 16:30 in India
+    ('{trigger: time, at: ["15:15", "16:15"]}', [1515, 1615]),
+    ('{trigger: time_pattern, minutes: 15}', [1515, 1615]),
+    ('{trigger: time_pattern, minutes: "/20"}', [1440, 1540]),
+])
+def test_triggers_fire_in_hours_that_start_at_half_past_in_the_time_zone(tmp_path, trigger, fired_at):
+    with FakeHomeAssistant(time_zone="Asia/Kolkata") as home_assistant:
+        home_assistant.add_statistic(measurement("sensor.distance", "m"), hourly(0.5, 0.5))
+        result = run_backtest(
+            home_assistant, tmp_path,
+            f"""
+            - triggers: [{trigger}]
+              sensor:
+                - name: When it last fired
+                  state: >
+                    {{{{ states('sensor.distance') | float(0) * 0 + now().hour * 100 + now().minute }}}}
+            """,
+            utc(2026, 11, 27, 9), utc(2026, 11, 27, 11),
+        )
+    assert [float(row["new_mean"]) for row in read_csv(result)] == fired_at
+
+
 def test_time_triggers_fire_at_each_listed_time_and_render_at_that_minute(home_assistant, tmp_path):
     home_assistant.add_statistic(measurement("sensor.distance", "m"), hourly(0.5, 0.5, 0.5, 0.5))
 

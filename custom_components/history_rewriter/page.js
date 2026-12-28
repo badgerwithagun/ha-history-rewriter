@@ -55,6 +55,8 @@ const counted = (count, one) => `${count.toLocaleString()} ${one}${count === 1 ?
 const listed = (names) => names.join(", ");
 const isEmpty = (value) => (value ?? "") === "";
 
+const firstTime = (minutePastHour) => `00:${String(minutePastHour).padStart(2, "0")}:00`;
+
 /** All of a statistic's history, or part of it. */
 class Period {
   constructor({ start, end } = {}) {
@@ -67,8 +69,8 @@ class Period {
     this.to = parts(end);
   }
 
-  inputs() {
-    const time = ({ date, time: clock }) => (date ? `${date}T${clock ?? "00:00:00"}` : undefined);
+  inputs(minutePastHour) {
+    const time = ({ date, time: clock }) => (date ? `${date}T${clock ?? firstTime(minutePastHour)}` : undefined);
     const [start, end] = this.whole ? [] : [time(this.from), time(this.to)];
     return { ...(start && { start }), ...(end && { end }) };
   }
@@ -190,11 +192,18 @@ class Tab {
     ];
   }
 
+  /** When a statistics hour starts: on the hour in UTC, which is at half past in India. */
+  get minutePastHour() {
+    const hour = new Date().setUTCMinutes(0, 0, 0);
+    return Number(new Intl.DateTimeFormat("en", { minute: "numeric", timeZone: this.hass.config.time_zone }).format(hour));
+  }
+
   timeFields(label, moment) {
+    const { minutePastHour } = this;
     return element("div", { className: "pair" },
       this.selector(label, { date: {} }, moment.date, (date) => { moment.date = date; this.changed(); }),
-      this.selector("On the hour", { time: { no_second: true } }, moment.time ?? "00:00:00",
-        (time) => { moment.time = time; this.changed(); }));
+      this.selector(minutePastHour ? `At ${minutePastHour} minutes past` : "On the hour", { time: { no_second: true } },
+        moment.time ?? firstTime(minutePastHour), (time) => { moment.time = time; this.changed(); }));
   }
 
   progressOf({ kind, progress, inputs, backup }) {
@@ -398,7 +407,7 @@ class RecalculateTab extends PreviewedTab {
     return {
       entity_id: this.sensor,
       ...(this.edited !== undefined && { template: this.edited }),
-      ...this.period.inputs(),
+      ...this.period.inputs(this.minutePastHour),
       ...(settings.length && {
         settings: Object.fromEntries(settings.map(({ entityId, value }) => [entityId, value])),
       }),
@@ -673,7 +682,7 @@ class RemapTab extends PreviewedTab {
       statistic_id: this.statisticId,
       table: points.sort((one, other) => one.old - other.old).map((point) => `${point.old},${point.new}`).join("\n"),
       ...(this.sums.length && { sums: this.sums }),
-      ...this.period.inputs(),
+      ...this.period.inputs(this.minutePastHour),
     };
   }
 
@@ -814,7 +823,7 @@ class BackupsTab extends Tab {
       ...this.periodFields("All history, to the last whole hour", "at the last whole hour"),
       element("div", { className: "buttons" }, element("span"),
         this.startButton("Export", () => this.start("export", {
-          statistic_id: this.statisticId, ...this.period.inputs(),
+          statistic_id: this.statisticId, ...this.period.inputs(this.minutePastHour),
         }), { id: "export" })),
     ];
   }

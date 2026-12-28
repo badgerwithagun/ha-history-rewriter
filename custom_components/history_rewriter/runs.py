@@ -71,7 +71,7 @@ async def async_remap(
 ) -> dict:
     entry = loaded_entry(hass)
     folder = run_folder(hass, entry)
-    request = (table, statistic_id, _as_utc(start), _as_utc(end), sums)
+    request = (table, statistic_id, _as_local(start), _as_local(end), sums)
     with entry.runtime_data.only_run(f"A remap of {statistic_id}"):
         if write:
             backup, result = await async_write(hass, folder, lambda runs: runs.remap(*request))
@@ -93,7 +93,7 @@ async def async_export(
     entry = loaded_entry(hass)
     with entry.runtime_data.only_run(f"An export of {statistic_id}"):
         name, backup = await async_read(
-            hass, run_folder(hass, entry), lambda runs: runs.export(statistic_id, _as_utc(start), _as_utc(end))
+            hass, run_folder(hass, entry), lambda runs: runs.export(statistic_id, _as_local(start), _as_local(end))
         )
     return {"backup": name, "exported": backup_counts(backup)}
 
@@ -123,8 +123,8 @@ async def async_undo(hass: HomeAssistant, name: str) -> dict:
     return {"restored": [backup_counts(backup) for backup in backups]}
 
 
-def _as_utc(at: datetime | None) -> datetime | None:
-    return None if at is None else dt_util.as_utc(at)
+def _as_local(at: datetime | None) -> datetime | None:
+    return None if at is None else dt_util.as_local(at)
 
 
 def _file_summary(file: BackupFile) -> dict:
