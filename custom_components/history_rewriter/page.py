@@ -55,7 +55,10 @@ class PageRuns:
         loaded_entry(self._hass).runtime_data.require_idle()
         self.latest = {"id": uuid4().hex, "kind": kind, "status": "running", **fields}
         self._tell()
-        self._hass.async_create_background_task(self._async_run(self.latest["id"], work), f"{DOMAIN} {kind}")
+        # Started eagerly, so that work keeps other runs out before another command is handled
+        self._hass.async_create_background_task(
+            self._async_run(self.latest["id"], work), f"{DOMAIN} {kind}", eager_start=True
+        )
 
     async def _async_run(self, run_id: str, work: Callable[[Callable[[int, int], None]], Awaitable[dict]]):
         def change(**fields: Any):
@@ -133,27 +136,44 @@ def _register_commands(hass: HomeAssistant, page_runs: PageRuns):
 
     @command("definition", {vol.Required("entity_id"): cv.entity_domain("sensor")})
     async def definition(message: dict) -> str:
-        return await hass.async_add_executor_job(find_template, Path(hass.config.config_dir), message["entity_id"])
+        return await async_definition(message)
 
-    def start_rewrite(kind: str, inputs: dict, previewed_template: str | None = None):
+    async def async_definition(inputs: dict) -> str:
+        """The one to try, or else the one saved now."""
+        return inputs.get("template") or await hass.async_add_executor_job(
+            find_template, Path(hass.config.config_dir), inputs["entity_id"]
+        )
+
+    def start_rewrite(kind: str, inputs: dict, template: str):
         async def rewrite(on_progress: Callable[[int, int], None]) -> dict:
-            request = replay_request(hass, "rewrite", **inputs) | {"utility_meters": {}, "energy_costs": {}}
-            outcome, replay = await async_rewrite(hass, request, kind == "write", on_progress, previewed_template)
-            return outcome | {name: replay[name] for name in ("summary", "chart", "unit", "template_sha256")}
+            request = replay_request(hass, "rewrite", **inputs | {"template": template})
+            outcome, replay = await async_rewrite(
+                hass, request | {"utility_meters": {}, "energy_costs": {}}, kind == "write", on_progress
+            )
+            return outcome | {name: replay[name] for name in ("summary", "chart", "unit")}
 
-        page_runs.async_start(kind, {"inputs": inputs}, rewrite)
+        page_runs.async_start(kind, {"inputs": inputs, "definition": template}, rewrite)
+
+    def latest_preview(run_id: str) -> dict:
+        latest = page_runs.latest
+        if latest is None or (latest["id"], latest["kind"], latest["status"]) != (run_id, "preview", "done"):
+            raise HomeAssistantError("That preview is no longer the latest: preview again")
+        return latest
 
     @command("preview", PREVIEW_SCHEMA)
     async def preview(message: dict):
-        start_rewrite("preview", {name: value for name, value in message.items() if name not in ("id", "type")})
+        inputs = {name: value for name, value in message.items() if name not in ("id", "type")}
+        start_rewrite("preview", inputs, await async_definition(inputs))
 
     @command("write", {vol.Required("preview"): str})
     async def write(message: dict):
         """Writes from the inputs and definition of the latest preview."""
-        latest = page_runs.latest
-        if latest is None or (latest["id"], latest["kind"], latest["status"]) != (message["preview"], "preview", "done"):
-            raise HomeAssistantError("That preview is no longer the latest: preview again")
-        start_rewrite("write", latest["inputs"], latest["result"]["template_sha256"])
+        definition = await async_definition(latest_preview(message["preview"])["inputs"])
+        # Asked for again, as another preview may have been made meanwhile
+        preview = latest_preview(message["preview"])
+        if definition != preview["definition"]:
+            raise HomeAssistantError("The sensor's definition has changed since the preview: preview again")
+        start_rewrite("write", preview["inputs"], definition)
 
     @command("undo", {vol.Required("backup"): cv.string})
     async def undo(message: dict):

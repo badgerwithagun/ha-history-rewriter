@@ -451,7 +451,7 @@ When you have changed a template sensor, its history still shows what the old de
 
 1. Open **History Rewriter** in the sidebar and pick the sensor.
 2. Press **Preview**. The chart shows the recorded history and what the current definition gives. Nothing is changed.
-3. Press **Write to history**, then **Replace**. A backup is made first, and **Undo** puts back what was there.
+3. Press **Write to history**, then **Write**. A backup is made first, and **Undo** puts back what was there.
 
 - **Definition:** the one saved in your configuration, so a YAML edit counts before you reload it. **Try a different one** lets you edit a copy, which doesn't change the sensor.
 - **Period:** all of the sensor's history up to now, or part of it, from one hour to another.

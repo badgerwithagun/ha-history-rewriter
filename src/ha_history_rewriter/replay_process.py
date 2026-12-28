@@ -100,7 +100,7 @@ def _plan_rewrite(pipe: Pipe, request: dict) -> dict:
     return {
         "summary": plan.backtest.summary, "report": plan.backtest.html_report(), "chart": plan.backtest.chart_lines(),
         "unit": pipe.get_statistics_metadata(plan.target.statistic_id)["statistics_unit_of_measurement"],
-        "template_sha256": plan.template_sha256, "plan": plan_to_json(plan),
+        "plan": plan_to_json(plan),
     }
 
 
@@ -109,7 +109,8 @@ def _inputs(pipe: Pipe, request: dict, compare_with: str | None = None) -> tuple
     template = request["template"]
     if template is not None:
         template = template if isinstance(template, str) else json.dumps(template)
-        _require_unrendered(template, request["sensor"])
+        if request["from_action"]:
+            _require_unrendered(template, request["sensor"])
     template, start, end = replay_inputs(
         pipe, Path(request["config_dir"]), request["sensor"], template,
         _time(request["start"], time_zone), _time(request["end"], time_zone), compare_with,

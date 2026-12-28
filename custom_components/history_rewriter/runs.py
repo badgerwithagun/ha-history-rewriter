@@ -29,23 +29,20 @@ def run_folder(hass: HomeAssistant, entry: ConfigEntry) -> Path:
 def replay_request(
     hass: HomeAssistant, action: str, entity_id: str, *, template: str | dict | list | None = None,
     start: datetime | None = None, end: datetime | None = None, settings: dict | list | None = None,
-    statistics_only: bool = False,
+    statistics_only: bool = False, from_action: bool = False,
 ) -> dict:
+    """from_action says that Home Assistant rendered any templates in the fields."""
     return {
         "action": action, "config_dir": hass.config.config_dir, "sensor": entity_id, "template": template,
         "start": start, "end": end, "settings": settings, "statistics_only": statistics_only,
+        "from_action": from_action,
     }
 
 
 async def async_rewrite(
-    hass: HomeAssistant, request: dict, write: bool, on_progress: Callable[[int, int], None] | None = None,
-    previewed_template: str | None = None,
+    hass: HomeAssistant, request: dict, write: bool, on_progress: Callable[[int, int], None] | None = None
 ) -> tuple[dict, dict]:
-    """What was written, or would be, and the replay's result.
-
-    request is a replay_request with derived statistics. previewed_template is the template_sha256 of the
-    preview's result: a write from another definition is refused.
-    """
+    """What was written, or would be, and the replay's result. request is a replay_request with derived statistics."""
     entry = loaded_entry(hass)
     replays = entry.runtime_data
     folder = run_folder(hass, entry)
@@ -54,8 +51,6 @@ async def async_rewrite(
         if refusal and write:
             raise ServiceValidationError(refusal)
         result = await replays.async_replay(request, on_progress)
-        if previewed_template not in (None, result["template_sha256"]):
-            raise ServiceValidationError("The sensor's definition has changed since the preview: preview again")
         if write:
             backup, writes = await async_write(hass, folder, lambda runs: runs.rewrite(plan_from_json(result["plan"])))
             outcome = {"written": True, "backup": backup}

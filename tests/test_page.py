@@ -4,6 +4,7 @@ import json
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 import yaml
@@ -26,6 +27,8 @@ template:
         state_class: measurement
         state: "{{ states('sensor.flow_temperature') | float * states('input_number.removed') | float(1) }}"
 """
+TIME_ZONE = "Asia/Tokyo"
+"""Away from UTC all year, so that a time read in the wrong zone shows."""
 THIS_HOUR = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
 HOURS = [THIS_HOUR - timedelta(hours=age) for age in range(48, 0, -1)]
 CHANGED = 30
@@ -45,7 +48,7 @@ def home_assistant(tmp_path_factory):
         "version": 4, "minor_version": 1, "key": "onboarding",
         "data": {"done": ["user", "core_config", "analytics", "integration"]},
     }))
-    with RealHomeAssistant(config_dir, time_zone="Europe/Lisbon") as home_assistant:
+    with RealHomeAssistant(config_dir, time_zone=TIME_ZONE) as home_assistant:
         home_assistant.add_statistic("sensor.flow_temperature", "°C", {hour: 30.0 + i for i, hour in enumerate(HOURS)})
         home_assistant.add_statistic(HEAT, "W", dict(zip(HOURS, RECORDED)))
         home_assistant.add_statistic(ORPHAN, "W", {hour: 1.0 for hour in HOURS})
@@ -88,6 +91,14 @@ def run_to_its_end(home_assistant, name, **fields) -> list[dict]:
         return states
 
 
+def wait_until_idle(home_assistant):
+    with home_assistant.websocket() as connection:
+        connection.send(json.dumps({"id": 1, "type": "history_rewriter/subscribe"}))
+        connection.recv()
+        while json.loads(connection.recv(timeout=60))["event"]["status"] == "running":
+            pass
+
+
 def hourly_means(home_assistant, statistic_id=HEAT) -> list[float]:
     reply = home_assistant.command({
         "type": "recorder/statistics_during_period", "statistic_ids": [statistic_id], "period": "hour",
@@ -125,10 +136,10 @@ def test_a_definition_changed_since_the_preview_isnt_written(home_assistant):
     configuration = Path(home_assistant.hass.config.config_dir, "configuration.yaml")
     configuration.write_text(TEMPLATES.replace("rise * 14", "rise * 15"))
     try:
-        failed = run_to_its_end(home_assistant, "write", preview=preview["id"])[-1]
+        reply = command(home_assistant, "write", preview=preview["id"])
     finally:
         configuration.write_text(TEMPLATES)
-    assert "has changed since the preview" in failed["error"]
+    assert "has changed since the preview" in reply["error"]["message"]
     assert hourly_means(home_assistant) == pytest.approx(RECORDED)
 
 
@@ -137,6 +148,21 @@ def test_a_run_is_refused_while_another_is_going(home_assistant):
     with entry.runtime_data.only_run("A rewrite of sensor.other"):
         reply = command(home_assistant, "preview", entity_id=HEAT)
     assert "A rewrite of sensor.other is running" in reply["error"]["message"]
+
+
+def test_one_of_two_runs_started_together_is_refused(home_assistant):
+    with home_assistant.websocket() as one, home_assistant.websocket() as other:
+        for connection in (one, other):
+            connection.send(json.dumps({"id": 1, "type": "history_rewriter/preview", "entity_id": HEAT}))
+        replies = [json.loads(connection.recv()) for connection in (one, other)]
+    assert sorted(reply["success"] for reply in replies) == [False, True]
+    wait_until_idle(home_assistant)
+
+
+def test_a_definition_with_a_fixed_state_can_be_previewed(home_assistant):
+    template = yaml.safe_dump([{"sensor": [{"name": "Heat output", "state": "5"}]}])
+    preview = run_to_its_end(home_assistant, "preview", entity_id=HEAT, template=template)[-1]
+    assert {new for _, _, new in preview["result"]["chart"]} == {5}
 
 
 def test_the_definition_is_given_as_it_can_be_edited(home_assistant):
@@ -175,7 +201,7 @@ def browser():
 
 @pytest.fixture
 def page(home_assistant, browser):
-    context = browser.new_context(locale="en-GB", viewport={"width": 1280, "height": 1000})
+    context = browser.new_context(locale="en-GB", timezone_id=TIME_ZONE, viewport={"width": 1280, "height": 1000})
     tokens = {
         "access_token": home_assistant.admin_token, "token_type": "Bearer", "expires_in": 1800, "refresh_token": "none",
         "hassUrl": home_assistant.url, "clientId": f"{home_assistant.url}/",
@@ -206,6 +232,7 @@ def test_a_changed_sensors_history_is_fixed_and_undone_on_the_page(home_assistan
     expect(page.locator("ha-chart-base canvas").first).to_be_visible()
 
     page.locator("#write").click()
+    expect(page.get_by_text("Write to history: replace 48 hours?")).to_be_visible()
     page.locator("#confirm").click()
     expect(page.get_by_text("The history of Heat output is written.")).to_be_visible()
     assert hourly_means(home_assistant) == pytest.approx(RECALCULATED)
@@ -237,3 +264,30 @@ def test_a_preview_of_other_fields_cant_be_written(page):
     expect(page.locator("ha-code-editor")).to_be_visible()
     expect(page.locator("#write")).to_have_count(0)
     expect(page.get_by_text("Preview again to write.")).to_be_visible()
+
+
+def test_part_of_the_history_can_be_written(page):
+    choose_sensor(page, "Heat output")
+    page.get_by_text("Part of it").click()
+    start = HOURS[-1].astimezone(ZoneInfo(TIME_ZONE))
+    choose_date(page, start)
+    hour_field = page.locator("ha-time-input input").first
+    hour_field.press("Control+a")
+    hour_field.press_sequentially(str(start.hour))
+    hour_field.press("Tab")
+    expect(hour_field).to_have_value(str(start.hour))
+    page.locator("#preview").click()
+    expect(page.locator("#difference")).to_have_text("No difference in 1 hour.")
+    expect(page.locator("#write")).to_be_visible()
+
+
+def choose_date(page, date):
+    """In the first date field, whose calendar opens on this month."""
+    page.locator("ha-date-input").first.click()
+    calendar = page.page.locator("ha-dialog-date-picker")
+    if date.month != datetime.now(date.tzinfo).month:
+        calendar.locator("[slot=previous]").click()
+    calendar.locator("calendar-month").get_by_text(str(date.day), exact=True).click()
+    calendar.get_by_text("OK", exact=True).click()
+    # It takes the focus back until it has closed
+    expect(calendar.locator("calendar-month")).to_be_hidden()

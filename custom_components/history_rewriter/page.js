@@ -211,7 +211,8 @@ class HistoryRewriterPage extends HTMLElement {
       ...(this.#wholeHistory ? [] : [
         this.#timeFields("From", this.#from),
         this.#timeFields("To", this.#to),
-        element("div", { className: "note" }, "Without a From date, it starts at the first hour. Without a To date, it ends now."),
+        element("div", { className: "note" }, "Without a From date, it starts at the first hour. Without a To date, it ends now. " +
+          `Times are in Home Assistant's time zone, ${this.#hass.config.time_zone}.`),
       ]),
       ...this.#definitionFields(),
       ...this.#fixedValueFields(),
@@ -360,11 +361,13 @@ class HistoryRewriterPage extends HTMLElement {
         element("span", { className: "note" }, "A backup is made first, so you can undo it."),
         this.#button("Write to history", () => { this.#confirming = true; this.#showOutcome(); }, { id: "write" }));
     }
-    const hours = run.result.statistics.reduce((total, { hours_overwritten: replaced }) => total + replaced, 0);
+    const total = (name) => run.result.statistics.reduce((sum, counts) => sum + counts[name], 0);
+    const changes = [["replace", "hours_overwritten"], ["add", "hours_added"], ["clear", "hours_cleared"]]
+      .filter(([, name]) => total(name)).map(([verb, name]) => `${verb} ${counted(total(name), "hour")}`);
     return element("div", { className: "buttons" },
-      element("strong", {}, `Replace ${counted(hours, "hour")} of recorded history?`),
+      element("strong", {}, `Write to history: ${changes.join(", ") || "recent states only"}?`),
       this.#button("Cancel", () => { this.#confirming = false; this.#showOutcome(); }, { appearance: "plain" }),
-      this.#button("Replace", () => this.#start({ type: "history_rewriter/write", preview: run.id }), {
+      this.#button("Write", () => this.#start({ type: "history_rewriter/write", preview: run.id }), {
         id: "confirm", variant: "danger",
       }));
   }
@@ -395,7 +398,7 @@ class HistoryRewriterPage extends HTMLElement {
       this.#chartOf(chart, unit, oldName, newName),
       element("div", { id: "difference" }, changed.length
         ? `${changed.length.toLocaleString()} of ${counted(both.length, "hour")} differ, by up to ${amount}.`
-        : `All ${counted(both.length, "hour")} already match the definition.`),
+        : `No difference in ${counted(both.length, "hour")}.`),
       ...summary.warnings.map((warning) => alertOf("warning", warning)),
     ];
   }

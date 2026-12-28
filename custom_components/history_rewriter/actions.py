@@ -129,7 +129,7 @@ def _period(call: ServiceCall) -> tuple[datetime | None, datetime | None]:
 def _replay_request(hass: HomeAssistant, call: ServiceCall, action: str) -> dict:
     options = {name: call.data.get(name) for name in ("template", "start", "end", "settings")}
     return replay_request(
-        hass, action, call.data["entity_id"], **options, statistics_only=call.data["statistics_only"]
+        hass, action, call.data["entity_id"], **options, statistics_only=call.data["statistics_only"], from_action=True
     )
 
 
