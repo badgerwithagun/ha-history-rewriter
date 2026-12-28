@@ -1,11 +1,18 @@
 name: Release
 
-# Run by hand on main once the version in pyproject.toml and manifest.json has gone up
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release, such as 0.2.0
+        required: true
 
 permissions:
   contents: write
+
+env:
+  VERSION: ${{ inputs.version }}
+  GH_TOKEN: ${{ github.token }}
 
 jobs:
   release:
@@ -13,6 +20,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check the version
+        run: |
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::$VERSION isn't a version such as 0.2.0"
+            exit 1
+          fi
+          if gh release view "v$VERSION" > /dev/null 2>&1; then
+            echo "::error::v$VERSION is already released"
+            exit 1
+          fi
+
+      - name: Set the version
+        run: |
+          sed -i "s/^version = .*/version = \"$VERSION\"/" pyproject.toml
+          sed -i "s/\"version\": .*/\"version\": \"$VERSION\"/" custom_components/history_rewriter/manifest.json
 
       - uses: astral-sh/setup-uv@v6
         with:
@@ -27,11 +50,16 @@ jobs:
       - name: Test
         run: pytest
 
+      # Nothing to commit if the files already hold the version
+      - name: Commit the version
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git diff --quiet || git commit -am "Release $VERSION"
+          git push origin HEAD:main
+
       # The zip is attached before the release is published, so the Marketplace never sees one without it
       - name: Release
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
           zip=$(python scripts/build_integration_zip.py "$RUNNER_TEMP")
-          gh release create "v$version" "$zip" --target "$GITHUB_SHA" --generate-notes
+          gh release create "v$VERSION" "$zip" --target "$(git rev-parse HEAD)" --generate-notes
