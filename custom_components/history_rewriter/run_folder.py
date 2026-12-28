@@ -5,7 +5,7 @@ The files are the command line's: either can undo the other's runs.
 
 import logging
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -131,8 +131,12 @@ class RunFolder:
         names = self._names()
         files = []
         for name in names[:count]:
-            stat = (self._path / name).stat()
-            file = _summary(self._path / name, stat.st_mtime_ns, stat.st_size)
+            try:
+                stat = (self._path / name).stat()
+                file = _summary(self._path / name, stat.st_mtime_ns, stat.st_size)
+            except FileNotFoundError:
+                # Deleted since it was listed
+                continue
             if file.error is None:
                 made_by, undone = run_of(entries, file.statistics[0] | {"exported_at": file.made_at})
                 file = replace(file, made_by=made_by, undone=undone)
@@ -141,10 +145,12 @@ class RunFolder:
 
     def _names(self) -> list[str]:
         """The files that may be backups, newest first."""
-        files = [
-            file for file in self._path.glob("*.json*") if file.name != LOG_NAME and file not in _being_written
-        ]
-        return [file.name for file in sorted(files, key=lambda file: file.stat().st_mtime, reverse=True)]
+        modified = {}
+        for file in self._path.glob("*.json*"):
+            if file.name != LOG_NAME and file not in _being_written:
+                with suppress(FileNotFoundError):
+                    modified[file.name] = file.stat().st_mtime
+        return sorted(modified, key=modified.get, reverse=True)
 
     @property
     def _log(self) -> Path:

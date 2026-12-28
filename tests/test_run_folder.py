@@ -604,3 +604,16 @@ def test_a_listed_backup_is_read_again_only_once_it_changes(level_runs, tmp_path
     path = tmp_path / "runs" / name
     path.write_text(path.read_text().splitlines()[0])
     assert [len(file.statistics) for file in level_runs.newest(5)[0]] == [1]
+
+
+def test_a_backup_deleted_while_the_list_is_read_is_left_out(level_runs, tmp_path, monkeypatch):
+    names = [level_runs.export(LEVEL)[0] for _ in range(2)]
+    list_names = level_runs._names
+
+    def names_before_a_deletion():
+        listed = list_names()
+        (tmp_path / "runs" / names[1]).unlink()
+        return listed
+
+    monkeypatch.setattr(level_runs, "_names", names_before_a_deletion)
+    assert [file.name for file in level_runs.newest(5)[0]] == names[:1]

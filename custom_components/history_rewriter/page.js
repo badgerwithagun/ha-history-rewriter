@@ -663,7 +663,7 @@ class RemapTab extends PreviewedTab {
     this.statisticId = inputs.statistic_id;
     this.sums = inputs.sums ?? [];
     this.period = new Period(inputs);
-    this.points = this.pointsIn(inputs.table).points;
+    ({ points: this.points, unreadLines: this.unreadLines } = this.pointsIn(inputs.table));
     this.showForm();
   }
 
@@ -732,11 +732,20 @@ class RemapTab extends PreviewedTab {
       element("h2", {}, "Old values and their new ones"),
       element("div", { className: "note" }, "You can paste two columns from a spreadsheet into any of these."),
       rows,
-      ...(this.unreadLines.length ? [alertOf("warning", "Left out of what you pasted, as each needs two numbers: " +
-        this.unreadLines.map((line) => line.trim().replace(/\s+/g, " ")).join("; "))] : []),
+      ...this.unreadWarning(),
       element("div", { className: "buttons" },
         this.button("Add a row", () => { this.points.push({}); this.changed(true); }, { appearance: "plain" })),
     ];
+  }
+
+  /** Stays while the lines are typed in by hand, until it is dismissed. */
+  unreadWarning() {
+    if (!this.unreadLines.length) return [];
+    const warning = alertOf("warning", "Left out of what you pasted, as each needs two numbers: " +
+      this.unreadLines.map((line) => line.trim().replace(/\s+/g, " ")).join("; "));
+    warning.dismissable = true;
+    warning.addEventListener("alert-dismissed-clicked", () => { this.unreadLines = []; this.changed(true); });
+    return [warning];
   }
 
   summaryOf(statistics) {

@@ -535,6 +535,9 @@ def test_pasted_lines_without_two_numbers_are_named(page):
     expect(page.get_by_text("Left out of what you pasted")).to_contain_text("5 unknown; 1,23.4 6")
     expect(page.locator("#table input")).to_have_count(4)
 
+    page.locator("ha-alert").get_by_role("button").click()
+    expect(page.get_by_text("Left out of what you pasted")).to_have_count(0)
+
 
 def test_a_preview_followed_by_a_run_in_another_tab_cant_be_written(page):
     choose_sensor(page, "Heat output")
