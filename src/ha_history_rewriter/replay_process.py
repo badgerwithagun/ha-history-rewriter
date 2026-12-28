@@ -22,7 +22,9 @@ import yaml
 from .backtest import backtest
 from .backtest_errors import BacktestError, MissingInputError, TemplateFileError
 from .reader import CommandReader, UnknownStatisticError
+from .plan_json import plan_to_json
 from .replay_inputs import replay_inputs
+from .rewrite import EnergyCost, RewriteError, UtilityMeter, plan_rewrite
 from .settings import parse_settings
 from .template_sensor import load_template_sensor
 
@@ -68,15 +70,36 @@ def main():
     # Anything printed would corrupt the messages
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
     try:
-        pipe.send({"type": "result", "result": _backtest(pipe, pipe.receive())})
+        request = pipe.receive()
+        replay = {"backtest": _backtest, "rewrite": _plan_rewrite}[request["action"]]
+        pipe.send({"type": "result", "result": replay(pipe, request)})
     except MissingInputError as error:
         pipe.send({"type": "error", "error": f"No statistics, setting or current state for "
                                              f"{', '.join(error.entity_ids)}: give each a state in settings"})
-    except (BacktestError, UnknownStatisticError, yaml.YAMLError) as error:
+    except (BacktestError, RewriteError, UnknownStatisticError, yaml.YAMLError) as error:
         pipe.send({"type": "error", "error": str(error)})
 
 
 def _backtest(pipe: Pipe, request: dict) -> dict:
+    template, start, end, options = _inputs(pipe, request, request["compare_with"])
+    result = backtest(pipe, template, start, end, compare_with=request["compare_with"], **options)
+    return {"summary": result.summary, "report": result.html_report()}
+
+
+def _plan_rewrite(pipe: Pipe, request: dict) -> dict:
+    """The plan is JSON text of its own, so whoever applies it can read it off Home Assistant's event loop."""
+    template, start, end, options = _inputs(pipe, request)
+    derived = [UtilityMeter(statistic_id, cycle) for statistic_id, cycle in request["utility_meters"].items()] + [
+        EnergyCost(statistic_id, **{"price_entity" if isinstance(price, str) else "price": price})
+        for statistic_id, price in request["energy_costs"].items()
+    ]
+    plan = plan_rewrite(pipe, template, start, end if request["end"] else None, derived=derived, **options)
+    return {
+        "summary": plan.backtest.summary, "report": plan.backtest.html_report(), "plan": plan_to_json(plan),
+    }
+
+
+def _inputs(pipe: Pipe, request: dict, compare_with: str | None = None) -> tuple[str, datetime, datetime, dict]:
     time_zone = ZoneInfo(pipe.get_config()["time_zone"])
     template = request["template"]
     if template is not None:
@@ -84,14 +107,12 @@ def _backtest(pipe: Pipe, request: dict) -> dict:
         _require_unrendered(template, request["sensor"])
     template, start, end = replay_inputs(
         pipe, Path(request["config_dir"]), request["sensor"], template,
-        _time(request["start"], time_zone), _time(request["end"], time_zone), request["compare_with"],
+        _time(request["start"], time_zone), _time(request["end"], time_zone), compare_with,
     )
-    result = backtest(
-        pipe, template, start, end, settings=parse_settings(request["settings"], time_zone),
-        compare_with=request["compare_with"], sensor=request["sensor"], statistics_only=request["statistics_only"],
-        on_progress=pipe.send_progress,
-    )
-    return {"summary": result.summary, "report": result.html_report()}
+    return template, start, end, {
+        "settings": parse_settings(request["settings"], time_zone), "sensor": request["sensor"],
+        "statistics_only": request["statistics_only"], "on_progress": pipe.send_progress,
+    }
 
 
 def _time(text: str | None, time_zone: ZoneInfo) -> datetime | None:

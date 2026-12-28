@@ -8,7 +8,9 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .backup import UnsupportedStatisticError, UnsupportedVersionError, export_statistic, read_backups, restore
+from .backup import (
+    UnreadableFileError, UnsupportedStatisticError, UnsupportedVersionError, export_statistic, read_backups, restore,
+)
 from .client import AuthenticationError, HomeAssistantClient, HomeAssistantError, UnknownStatisticError
 from .reader import first_hour
 from .recorder import RecorderError
@@ -214,7 +216,7 @@ def main(argv: list[str] | None = None) -> int:
         return _run(arguments, access_token)
     except (
         AuthenticationError, HomeAssistantError, UnknownStatisticError, UnsupportedStatisticError,
-        UnsupportedVersionError, RecorderError,
+        UnsupportedVersionError, UnreadableFileError, RecorderError,
     ) as error:
         print(error, file=sys.stderr)
         return 1

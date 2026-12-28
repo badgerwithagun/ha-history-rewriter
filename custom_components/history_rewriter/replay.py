@@ -7,6 +7,7 @@ import os
 import struct
 import sys
 from asyncio.subprocess import PIPE, Process
+from contextlib import contextmanager
 from pathlib import Path
 
 from homeassistant.core import HomeAssistant
@@ -32,14 +33,16 @@ class Replays:
         self._process: Process | None = None
         self._stopping = False
 
-    async def async_backtest(self, request: dict) -> dict:
+    @contextmanager
+    def only_run(self, name: str):
+        """Keeps other runs out."""
         if self._stopping:
             raise ServiceValidationError("History Rewriter is stopping")
         if self._running:
-            raise ServiceValidationError(f"A replay of {self._running} is running{self._progress}: try again later")
-        self._running, self._progress = request["sensor"], ""
+            raise ServiceValidationError(f"{self._running} is running{self._progress}: try again later")
+        self._running, self._progress = name, ""
         try:
-            return await self._async_run(request)
+            yield
         finally:
             self._running = None
 
@@ -49,7 +52,8 @@ class Replays:
             _kill(self._process)
             await self._process.wait()
 
-    async def _async_run(self, request: dict) -> dict:
+    async def async_replay(self, request: dict) -> dict:
+        """Only within only_run."""
         self._process = process = await asyncio.create_subprocess_exec(
             sys.executable, "-c", START, *sys.path, str(Path(__file__).parent),
             stdin=PIPE, stdout=PIPE, stderr=PIPE,

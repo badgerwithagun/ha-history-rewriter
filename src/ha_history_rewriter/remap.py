@@ -17,10 +17,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
-from .backup import _spook_metadata, _spook_row, backup_id, export_statistic, read_statistic, write_backup
+from .backup import append_to_log, backup_id, export_statistic, read_statistic, write_backup
 from .reader import HistoryReader
 from .recorder import RecorderDatabase
-from .rewrite import BATCH_SIZE, RECORDER_MARGIN, RewriteError, _append, _row_before, _shift_sums
+from .rewrite import BATCH_SIZE, RECORDER_MARGIN, RewriteError, _row_before, _shift_sums
 
 if TYPE_CHECKING:
     from .client import HomeAssistantClient
@@ -326,7 +326,7 @@ def apply_remap(
         }
         if statistic.statistic_id != measurement_id:
             entry["derived_from"] = measurement_id
-        _append(log_file, entry)
+        append_to_log(log_file, entry)
         writes.append(statistic.outcome(backup_id(saved)))
 
     recorder_seconds = None
@@ -346,10 +346,9 @@ def apply_remap(
                     statistic.sum_change, saved["metadata"]["unit_of_measurement"],
                 )
     for statistic in plan.statistics:
-        metadata = _spook_metadata(backups[statistic.statistic_id])
-        rows = [_spook_row(row) for row in statistic.rows]
-        for batch_start in range(0, len(rows), batch_size):
-            client.import_statistics(metadata, rows[batch_start:batch_start + batch_size])
+        metadata = backups[statistic.statistic_id]["metadata"]
+        for batch_start in range(0, len(statistic.rows), batch_size):
+            client.import_statistics(metadata, statistic.rows[batch_start:batch_start + batch_size])
     return RemapResult(
         hourly_end=plan.hourly_end, cutoff=plan.cutoff, writes=writes, recorder_seconds=recorder_seconds
     )
