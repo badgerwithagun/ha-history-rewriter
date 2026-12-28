@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
-from .backup import append_to_log, backup_id, export_statistic, read_statistic, write_backup
+from .backup import CIRCULAR_MEAN, PendingLog, append_to_log, backup_id, export_statistic, read_statistic, write_backup
 from .reader import HistoryReader
 from .recorder import RecorderTables
 from .rewrite import RECORDER_MARGIN, RewriteError, _row_before, _shift_sums
@@ -26,10 +26,6 @@ if TYPE_CHECKING:
     from .writer import HistoryWriter
 
 FIVE_MINUTES = 300
-COMPILE_DELAY = 20
-"""Seconds after each 5-minute boundary by which the recorder has compiled the period that just ended."""
-WRITE_WINDOW = 150
-"""Seconds after that in which a run to now must write the recorder: well before the next compile."""
 
 
 class RemapError(RewriteError):
@@ -140,7 +136,6 @@ class RemapPlan:
     hourly_end: datetime
     cutoff: datetime
     to_now: bool
-    planned_at: datetime
     table_sha256: str
 
 
@@ -160,17 +155,19 @@ def plan_remap(
     A sum's change in an hour is scaled by the table's slope across the statistic's min and max that hour, so a sum
     counting the statistic's falls (or rises) counts them as the new values would. Later sums carry on from the new.
 
-    With no period_end the period runs to now, which needs the recorder's tables. table is the CSV of the table.
+    With no period_end the period runs to now, which needs the recorder's tables: hourly rows are mapped as far as
+    the recorder has compiled, and 5-minute rows and states to now. table is the CSV of the table.
     """
     table_text, table = table, Table.parse(table)
-    sums = sums or []
+    sums = list(dict.fromkeys(sums or []))
     now = now or datetime.now(timezone.utc)
     if period_start != period_start.replace(minute=0, second=0, microsecond=0):
         raise RemapError(f"The period's start must be on the hour, as statistics are hourly, not {period_start}")
     if period_end is None:
         if tables is None:
             raise RemapError("A period to now restates 5-minute rows and states too: give --recorder-db, or an end")
-        cutoff, hourly_end = now, now.replace(minute=0, second=0, microsecond=0)
+        cutoff = now
+        hourly_end = (tables.compiled_until() or now).replace(minute=0, second=0, microsecond=0)
     else:
         if period_end != period_end.replace(minute=0, second=0, microsecond=0):
             raise RemapError(f"The period's end must be on the hour, or left out to mean now, not {period_end}")
@@ -182,9 +179,12 @@ def plan_remap(
         raise RemapError("The period holds no complete hour")
     for sum_id in sums:
         if not reader.get_statistics_metadata(sum_id)["has_sum"]:
-            raise RemapError(f"{sum_id} has no sum: --sum takes a total or total_increasing statistic")
-    if reader.get_statistics_metadata(statistic_id)["mean_type"] == 0:
-        raise RemapError(f"{statistic_id} has no mean: remap a measurement, and give its totals with --sum")
+            raise RemapError(f"{sum_id} has no sum: only a total or total_increasing statistic counts changes")
+    mean_type = reader.get_statistics_metadata(statistic_id)["mean_type"]
+    if mean_type == 0:
+        raise RemapError(f"{statistic_id} has no mean: remap a measurement, and give its totals as the sums")
+    if mean_type == CIRCULAR_MEAN:
+        raise RemapError(f"{statistic_id} has a circular mean, which a table would map as arithmetic")
 
     level_rows = read_statistic(reader, statistic_id, period_start, hourly_end)[1]
     outside = {statistic_id: 0}
@@ -251,7 +251,14 @@ def plan_remap(
         ))
     return RemapPlan(
         statistics=statistics, period_start=period_start, hourly_end=hourly_end, cutoff=cutoff,
-        to_now=period_end is None, planned_at=now, table_sha256=hashlib.sha256(table_text.encode()).hexdigest(),
+        to_now=period_end is None, table_sha256=hashlib.sha256(table_text.encode()).hexdigest(),
+    )
+
+
+def preview_remap(plan: RemapPlan) -> RemapResult:
+    return RemapResult(
+        hourly_end=plan.hourly_end, cutoff=plan.cutoff,
+        writes=[statistic.outcome(None) for statistic in plan.statistics], recorder_seconds=None,
     )
 
 
@@ -260,16 +267,17 @@ def apply_remap(
     writer: HistoryWriter,
     *,
     backup: TextIO,
-    log_file: Path,
-    clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    log_file: Path | PendingLog,
+    before_writing: Callable[[], None] = lambda: None,
 ) -> RemapResult:
-    """A plan made with the recorder's tables needs a writer that has them."""
+    """A plan made with the recorder's tables needs a writer that has them.
+
+    before_writing is called once everything is backed up, and can still refuse: nothing is logged by then.
+    """
     if writer.tables is None and any(statistic.five_minute_rows or statistic.states for statistic in plan.statistics):
         raise RemapError("The plan holds 5-minute rows and states too: give the recorder's database")
-    if plan.to_now:
-        require_write_window(clock(), started_at=plan.planned_at)
     measurement_id = plan.statistics[0].statistic_id
-    writes, backups = [], {}
+    writes, backups, log_entries = [], {}, []
     for statistic in plan.statistics:
         saved = export_statistic(writer, statistic.statistic_id, plan.period_start, plan.hourly_end)
         if writer.tables is not None:
@@ -284,13 +292,13 @@ def apply_remap(
         }
         if statistic.statistic_id != measurement_id:
             entry["derived_from"] = measurement_id
-        append_to_log(log_file, entry)
+        log_entries.append(entry)
         writes.append(statistic.outcome(backup_id(saved)))
 
+    before_writing()
+    append_to_log(log_file, *log_entries)
     recorder_seconds = None
     if writer.tables is not None:
-        if plan.to_now:
-            require_write_window(clock(), started_at=plan.planned_at)
         recorder_seconds = writer.tables.update(
             [state for statistic in plan.statistics for state in statistic.states],
             [row for statistic in plan.statistics for row in statistic.five_minute_rows],
@@ -364,22 +372,3 @@ def _recorder_updates(tables, table, statistic_id, sums, period_start, cutoff, h
             backup["five_minute_rows"].append(row)
         updates[sum_id] = ([], rows, {"backup": backup, "final": running if rows else None})
     return updates
-
-
-def require_write_window(now: datetime, started_at: datetime | None = None):
-    """Refuses unless now is after the last 5-minute compile and well before the next, and in the same window."""
-    since_boundary = now.timestamp() % FIVE_MINUTES
-    same_window = started_at is None or now.timestamp() // FIVE_MINUTES == started_at.timestamp() // FIVE_MINUTES
-    if not (COMPILE_DELAY <= since_boundary <= COMPILE_DELAY + WRITE_WINDOW and same_window):
-        raise RemapError(
-            f"A period to now must be written between {COMPILE_DELAY} and {COMPILE_DELAY + WRITE_WINDOW} seconds "
-            f"after a 5-minute boundary, between the recorder's compiles: it's {since_boundary:.0f}"
-        )
-
-
-def seconds_until_write_window(now: datetime, needed: float = 60) -> float:
-    """How long to wait for a write window with at least needed seconds left in it."""
-    since_boundary = now.timestamp() % FIVE_MINUTES
-    if COMPILE_DELAY <= since_boundary <= COMPILE_DELAY + WRITE_WINDOW - needed:
-        return 0.0
-    return (COMPILE_DELAY - since_boundary) % FIVE_MINUTES

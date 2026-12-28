@@ -9,11 +9,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
 from .client import HomeAssistantClient
-from .remap import RemapError, RemapResult, apply_remap, plan_remap, require_write_window
+from .remap import RemapError, RemapResult, apply_remap, plan_remap, preview_remap
 from .rewrite import (
     EnergyCost, RewriteError, StatisticWrite, UtilityMeter, apply_rewrite, plan_rewrite, preview_rewrite,
 )
-from .spook_writer import BATCH_SIZE, SpookWriter, require_hour_left
+from .spook_writer import BATCH_SIZE, SpookWriter, require_hour_left, require_write_window
 
 if TYPE_CHECKING:
     # A replay needs the homeassistant package and PyYAML; a remap doesn't
@@ -95,13 +95,16 @@ def remap(
     if write and (backup is None or log_file is None):
         raise RemapError("A write needs a backup and a log file")
     now = clock()
-    if write and period_end is None and recorder is not None:
-        require_write_window(now)
+
+    def require_between_compiles():
+        if period_end is None and recorder is not None:
+            require_write_window(clock(), started_at=now)
+
+    if write:
+        require_between_compiles()
     writer = SpookWriter(client, recorder, batch_size)
     plan = plan_remap(client, table, statistic_id, period_start, period_end, sums=sums, tables=writer.tables, now=now)
-    if write:
-        return apply_remap(plan, writer, backup=backup, log_file=log_file, clock=clock)
-    return RemapResult(
-        hourly_end=plan.hourly_end, cutoff=plan.cutoff,
-        writes=[statistic.outcome(None) for statistic in plan.statistics], recorder_seconds=None,
-    )
+    if not write:
+        return preview_remap(plan)
+    require_between_compiles()
+    return apply_remap(plan, writer, backup=backup, log_file=log_file, before_writing=require_between_compiles)

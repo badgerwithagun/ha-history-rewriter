@@ -44,6 +44,12 @@ class Snapshot:
     five_minute_rows: list[dict] = field(default_factory=list)
     states: list[dict] = field(default_factory=list)
 
+    @property
+    def last_row_end(self) -> datetime:
+        """Or its start, if it has no 5-minute rows."""
+        starts = [row["start_ts"] for row in self.five_minute_rows]
+        return datetime.fromtimestamp(max(starts) + FIVE_MINUTES, timezone.utc) if starts else self.start
+
     def to_json(self) -> dict:
         """With binary columns such as a state's context ID as {"hex": ...}."""
         def encode(rows):
@@ -70,6 +76,10 @@ def first_whole_hour(at: datetime) -> datetime:
 
 class RecorderTables(ABC):
     """Rows are whole, as dicts by column name. A subclass moves them; the rules for changing them are here."""
+
+    @abstractmethod
+    def last_compile(self) -> datetime | None:
+        """The start of the last 5 minutes the recorder has compiled, or None if it has compiled none."""
 
     @abstractmethod
     def transaction(self) -> AbstractContextManager:
@@ -112,6 +122,10 @@ class RecorderTables(ABC):
     def add_to_sums(self, table: Table, metadata_id: int, start: float, amount: float):
         """In every row from start on."""
 
+    def compiled_until(self) -> datetime | None:
+        start = self.last_compile()
+        return None if start is None else start + timedelta(seconds=FIVE_MINUTES)
+
     def statistic_metadata_id(self, statistic_id: str) -> int:
         row = self.find_statistic(statistic_id)
         if row is None:
@@ -149,26 +163,32 @@ class RecorderTables(ABC):
             self.update_rows(STATES, states)
         return time.monotonic() - started
 
-    def replace(self, snapshot: Snapshot, hours_from: datetime | None = None) -> float:
+    def replace(
+        self, snapshot: Snapshot, hours_from: datetime | None = None, rows_end: datetime | None = None
+    ) -> float:
         """Makes the snapshot's period hold exactly its rows and states, in one transaction; returns its seconds.
 
-        Rows and states with an id are put back whole under it; those without get a new one. 5-minute rows after the
-        period, such as the recorder compiled while a run to now was replaying, carry on from its last sum.
+        Rows and states with an id are put back whole under it; those without get a new one.
         The entity's latest state keeps its id: see _keeping_latest_id.
-        Any hours the recorder has compiled from hours_from on are brought in line with their 5-minute rows.
+        With hours_from, 5-minute rows after the period, such as the recorder compiled while a run to now was
+        replaying, carry on from its last sum, and any hours compiled from hours_from on are brought in line with
+        their 5-minute rows. Without it, later rows are left alone.
+        rows_end is where the period ends for 5-minute rows, if that is before the snapshot's end.
         """
         started = time.monotonic()
+        rows_end = rows_end or snapshot.end
         with self.transaction():
             current = self.snapshot(snapshot.statistic_id, snapshot.start, snapshot.end)
             states = self._keeping_latest_id(snapshot, current)
             current_state_ids = _ids(STATES, current.states)
+            current_rows = [row for row in current.five_minute_rows if row["start_ts"] < rows_end.timestamp()]
             next_state = next(iter(self._states(snapshot.statistic_id, snapshot.end.timestamp(), limit=1)), None)
             # A later state may point at one removed as the state before it
             self.unlink_states(current_state_ids | _ids(STATES, states))
             self.delete_rows(STATES, current_state_ids | _ids(STATES, states))
             self.delete_rows(
                 FIVE_MINUTE_ROWS,
-                _ids(FIVE_MINUTE_ROWS, current.five_minute_rows) | _ids(FIVE_MINUTE_ROWS, snapshot.five_minute_rows),
+                _ids(FIVE_MINUTE_ROWS, current_rows) | _ids(FIVE_MINUTE_ROWS, snapshot.five_minute_rows),
             )
             self.insert_rows(FIVE_MINUTE_ROWS, snapshot.five_minute_rows)
             self._insert_states(states)
@@ -177,9 +197,9 @@ class RecorderTables(ABC):
                     snapshot.statistic_id, datetime.fromtimestamp(next_state["last_updated_ts"], timezone.utc)
                 )
                 self.update_rows(STATES, [next_state | {"old_state_id": before["state_id"] if before else None}])
-            shift = self._carry_sums_on(current.five_minute_rows, snapshot.five_minute_rows, snapshot.end)
             if hours_from is not None:
-                self._restate_hours(snapshot, hours_from, shift)
+                shift = self._carry_sums_on(current_rows, snapshot.five_minute_rows, rows_end)
+                self._restate_hours(snapshot.statistic_id, hours_from, rows_end, shift)
         return time.monotonic() - started
 
     def _insert_states(self, states: list[dict]):
@@ -222,10 +242,10 @@ class RecorderTables(ABC):
         self.add_to_sums(FIVE_MINUTE_ROWS, last["metadata_id"], end.timestamp(), shift)
         return shift
 
-    def _restate_hours(self, snapshot: Snapshot, hours_from: datetime, shift: float):
-        """shift is what the sums of the 5-minute rows after the snapshot have been shifted by."""
-        metadata_id = self.statistic_metadata_id(snapshot.statistic_id)
-        end = snapshot.end.timestamp()
+    def _restate_hours(self, statistic_id: str, hours_from: datetime, rows_end: datetime, shift: float):
+        """shift is what the sums of the 5-minute rows from rows_end on have been shifted by."""
+        metadata_id = self.statistic_metadata_id(statistic_id)
+        end = rows_end.timestamp()
         restated = []
         for hour in self.rows(HOURLY_ROWS, metadata_id, hours_from.timestamp(), end):
             start = hour["start_ts"]

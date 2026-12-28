@@ -2,14 +2,14 @@
 
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager, nullcontext
-from datetime import datetime
+from datetime import datetime, timezone
 
 from homeassistant.components.recorder.db_schema import (
-    StateAttributes, States, StatesMeta, Statistics, StatisticsMeta, StatisticsShortTerm,
+    StateAttributes, States, StatesMeta, Statistics, StatisticsMeta, StatisticsRuns, StatisticsShortTerm,
 )
 from homeassistant.const import __version__
 from homeassistant.util.collection import chunked_or_all
-from sqlalchemy import bindparam, delete, insert, select, update
+from sqlalchemy import bindparam, delete, func, insert, select, update
 from sqlalchemy.orm import Session
 
 from .ha_history_rewriter.backup import UnsupportedStatisticError
@@ -29,6 +29,10 @@ IDS_PER_QUERY = 500
 class SessionTables(RecorderTables):
     def __init__(self, session: Session):
         self._session = session
+
+    def last_compile(self) -> datetime | None:
+        start = self._session.scalar(select(func.max(StatisticsRuns.start)))
+        return None if start is None else start.replace(tzinfo=timezone.utc)
 
     def transaction(self):
         """Part of the session's, which RecorderSessions commits."""

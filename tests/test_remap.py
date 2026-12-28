@@ -8,8 +8,9 @@ from ha_history_rewriter import HomeAssistantClient
 from ha_history_rewriter.command_line_runs import remap
 from ha_history_rewriter.recorder import restore_first_format
 from ha_history_rewriter.recorder_database import RecorderDatabase
-from ha_history_rewriter.remap import RemapError, Table, seconds_until_write_window
-from ha_history_rewriter.rewrite import UndoError
+from ha_history_rewriter.remap import RemapError, Table
+from ha_history_rewriter.rewrite import RewriteError, UndoError
+from ha_history_rewriter.spook_writer import seconds_until_write_window
 from recorder_tables import make_recorder
 from recorder_tables import recorded as recorded_whole
 from test_rewrite import run_undo, saved_backup
@@ -123,6 +124,18 @@ def test_refuses_a_period_it_cant_restate(level, tmp_path, period_end, now, reco
         run_remap(level, tmp_path, period_end, now, recorder=recorder)
 
 
+def test_a_sum_named_twice_is_scaled_once(level, tmp_path):
+    with HomeAssistantClient.connect(level.url, "valid-token") as client:
+        result = remap(client, DOUBLE, "sensor.level", at(9), at(12), sums=["sensor.used"] * 2, clock=lambda: at(13))
+    assert [write.statistic_id for write in result.writes] == ["sensor.level", "sensor.used"]
+
+
+def test_refuses_a_circular_mean(level):
+    level.add_statistic(LEVEL | {"statistic_id": "sensor.direction", "mean_type": 2}, [])
+    with HomeAssistantClient.connect(level.url, "valid-token") as client, pytest.raises(RemapError, match="circular"):
+        remap(client, DOUBLE, "sensor.direction", at(9), at(12), clock=lambda: at(13))
+
+
 def test_refuses_a_sum_without_a_sum(level, tmp_path):
     with HomeAssistantClient.connect(level.url, "valid-token") as client, pytest.raises(RemapError, match="no sum"):
         remap(client, DOUBLE, "sensor.level", at(9), at(12), sums=["sensor.level"], clock=lambda: at(13))
@@ -175,9 +188,24 @@ def test_undo_of_a_period_to_now_needs_the_recorder_and_puts_it_back(level, tmp_
 
 @pytest.mark.parametrize("now", [at(12, 0, 5), at(12, 3, 30)])
 def test_a_period_to_now_is_written_only_between_the_recorders_compiles(level, tmp_path, recorder, now):
-    with pytest.raises(RemapError, match="5-minute boundary"):
+    with pytest.raises(RewriteError, match="5-minute boundary"):
         run_remap(level, tmp_path, None, now, recorder=recorder, write=True)
     assert not level.imports
+
+
+def test_a_remap_refused_after_its_backups_isnt_logged(level, tmp_path, recorder):
+    backups = tmp_path / "backups.jsonl"
+
+    def clock():
+        return at(12, 4) if backups.exists() and backups.stat().st_size else at(12, 1)
+
+    with HomeAssistantClient.connect(level.url, "valid-token") as client, backups.open("w", buffering=1) as backup, \
+            pytest.raises(RewriteError, match="5-minute boundary"):
+        remap(
+            client, DOUBLE, "sensor.level", at(9), sums=["sensor.used"], recorder=recorder, write=True,
+            backup=backup, log_file=tmp_path / "rewrites.jsonl", clock=clock,
+        )
+    assert backups.read_text() and not (tmp_path / "rewrites.jsonl").exists()
 
 
 def test_waits_for_a_write_window_with_time_left_in_it():

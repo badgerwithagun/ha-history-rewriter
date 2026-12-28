@@ -424,7 +424,7 @@ def _wait_for_write_window():
     """Before connecting, as Home Assistant may close a connection left idle while waiting."""
     import time
 
-    from .remap import seconds_until_write_window
+    from .spook_writer import seconds_until_write_window
 
     if wait := seconds_until_write_window(datetime.now(timezone.utc)):
         until = datetime.fromtimestamp(time.time() + wait, timezone.utc)
