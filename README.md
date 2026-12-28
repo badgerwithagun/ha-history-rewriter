@@ -1,5 +1,7 @@
 # ha-history-rewriter
 
+[![Open your Home Assistant instance and open a repository in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=badgerwithagun&repository=ha-history-rewriter&category=integration)
+
 Have you ever fixed a bug in a Home Assistant template sensor, or changed the formula behind one, then had to resign yourself to waiting for weeks to see if the new definition works, and to get used to the old history being wrong? No longer!
 
 ha-history-rewriter comes in two parts:
@@ -416,7 +418,9 @@ Puts back what a `rewrite` or `remap` replaced, for each backup in the files, in
 
 The `history_rewriter` integration runs a backtest from inside Home Assistant, with no access token and no command line. It can't write history yet: use the command line for that. It needs Home Assistant 2026.12 or later.
 
-To install it from the Marketplace, connect the Marketplace to GitHub, then add `badgerwithagun/ha-history-rewriter` as a custom repository of type integration and download it. Restart Home Assistant if it asks, then add **History Rewriter** under Settings > Devices & services.
+[![Open your Home Assistant instance and open a repository in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=badgerwithagun&repository=ha-history-rewriter&category=integration)
+
+The button opens your own Home Assistant and offers to add this repository to its Marketplace, which must be connected to GitHub. You can also add `badgerwithagun/ha-history-rewriter` there yourself, as a custom repository of type integration. Then download it, restart Home Assistant if it asks, and add **History Rewriter** under Settings > Devices & services.
 
 To install it by hand, copy it into Home Assistant's config folder and restart Home Assistant before adding it.
 
