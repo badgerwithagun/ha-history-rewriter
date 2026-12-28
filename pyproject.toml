@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ha-history-rewriter"
+version = "0.2.0"
+description = "Re-derive and rewrite Home Assistant long-term statistics for template sensors"
+requires-python = ">=3.12"
+dependencies = ["websockets>=13"]
+
+[project.optional-dependencies]
+# Rendering uses Home Assistant's own template engine: pin it to the production version.
+backtest = ["homeassistant==2026.12.1"]
+# The last three are what Home Assistant's recorder installs when it starts, for the integration's tests.
+test = [
+    "pytest>=8", "voluptuous>=0.13", "SQLAlchemy==2.1.9", "fnv-hash-fast==2.0.3", "psutil-home-assistant==0.0.1",
+]
+
+[project.scripts]
+ha-history-rewriter = "ha_history_rewriter.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]
+# The fake Home Assistant imports voluptuous before Home Assistant replaces it with probatio
+filterwarnings = ["ignore:install_as_voluptuous is shadowing:RuntimeWarning"]

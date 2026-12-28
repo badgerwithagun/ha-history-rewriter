@@ -1,0 +1,32 @@
+backtest:
+  fields:
+    entity_id:
+      required: true
+      example: sensor.my_sensor
+      selector:
+        entity:
+          domain: sensor
+    start:
+      example: "2026-11-01 00:00:00"
+      selector:
+        datetime:
+    end:
+      example: "2026-12-01 00:00:00"
+      selector:
+        datetime:
+    template:
+      selector:
+        text:
+          multiline: true
+    settings:
+      example: '{"input_boolean.use_correction": true}'
+      selector:
+        object:
+    compare_with:
+      example: sensor.my_sensor_old
+      selector:
+        statistic:
+    statistics_only:
+      default: false
+      selector:
+        boolean:

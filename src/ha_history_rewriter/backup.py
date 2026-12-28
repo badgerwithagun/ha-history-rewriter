@@ -1,0 +1,181 @@
+"""Backups of a statistic's hourly rows, in the shape recorder.import_statistics takes."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import TYPE_CHECKING, TextIO
+
+from .reader import HistoryReader
+from .recorder import RecorderDatabase, RecorderError, restore_snapshot
+
+if TYPE_CHECKING:
+    from .client import HomeAssistantClient
+
+ROW_FIELDS = ("mean", "min", "max", "state", "sum")
+CIRCULAR_MEAN = 2
+
+
+CLEAR_RANGE_VERSION = (2026, 12)
+"""The first Home Assistant release checked to clear only a range of a statistic's rows: older ones clear it all."""
+
+
+class UnsupportedStatisticError(Exception):
+    pass
+
+
+class UnsupportedVersionError(Exception):
+    pass
+
+
+def require_range_clear(client: HomeAssistantClient, statistic_id: str):
+    year, month = (int(part) for part in client.ha_version.split(".")[:2])
+    if (year, month) < CLEAR_RANGE_VERSION:
+        raise UnsupportedVersionError(
+            f"{statistic_id}: replacing a period of statistics needs Home Assistant "
+            f"{'.'.join(map(str, CLEAR_RANGE_VERSION))} or later to clear it, but this is {client.ha_version}"
+        )
+
+
+def export_statistic(
+    client: HomeAssistantClient,
+    statistic_id: str,
+    period_start: datetime,
+    period_end: datetime,
+    recorder: Path | None = None,
+) -> dict:
+    """The statistic's hourly rows, as a backup.
+
+    With the recorder's database, its 5-minute rows and its entity's recorded states go in the backup's recorder.
+    """
+    exported_at = datetime.now(timezone.utc)
+    ha_metadata, rows = read_statistic(client, statistic_id, period_start, period_end)
+    backup = {
+        "statistic_id": statistic_id,
+        "exported_at": exported_at.isoformat(),
+        "ha_version": client.ha_version,
+        "metadata": {
+            "statistic_id": statistic_id,
+            "source": ha_metadata["source"],
+            "name": ha_metadata["name"],
+            "unit_of_measurement": ha_metadata["statistics_unit_of_measurement"],
+            "mean_type": ha_metadata["mean_type"],
+            "has_sum": ha_metadata["has_sum"],
+        },
+        "period_start": period_start.isoformat(),
+        "period_end": period_end.isoformat(),
+        "rows": rows,
+    }
+    if recorder is not None:
+        backup["recorder"] = RecorderDatabase(recorder).snapshot(statistic_id, period_start, period_end).to_json()
+    return backup
+
+
+def write_backup(backup: dict, stream: TextIO):
+    """One line of JSON, flushed before anything is written to Home Assistant."""
+    stream.write(json.dumps(backup) + "\n")
+    stream.flush()
+
+
+def read_backups(text: str) -> list[dict]:
+    """Every backup in text: JSON values one after another, one per line or pretty-printed, as cat joins them."""
+    decoder = json.JSONDecoder()
+    text, backups, position = text.strip(), [], 0
+    while position < len(text):
+        backup, position = decoder.raw_decode(text, position)
+        backups.append(backup)
+        while position < len(text) and text[position].isspace():
+            position += 1
+    return backups
+
+
+def backup_id(backup: dict) -> str:
+    """Names a backup in the log: the statistic and the time it was exported."""
+    return f"{backup['statistic_id']} {backup['exported_at']}"
+
+
+def legacy_backup_name(backup: dict) -> str:
+    """The file name versions before backup_id gave a backup, which their log entries name it by."""
+    return f"{backup['statistic_id']}_{datetime.fromisoformat(backup['exported_at']):%Y%m%dT%H%M%S%fZ}.json"
+
+
+def read_statistic(
+    client: HistoryReader, statistic_id: str, period_start: datetime, period_end: datetime
+) -> tuple[dict, list[dict]]:
+    """The statistic's metadata, and its hourly rows in its statistics unit, shaped for import."""
+    ha_metadata = client.get_statistics_metadata(statistic_id)
+    unit_class = ha_metadata["unit_class"]
+    units_wanted = {unit_class: ha_metadata["statistics_unit_of_measurement"]} if unit_class is not None else None
+    rows = client.statistics_during_period(statistic_id, period_start, period_end, units_wanted)
+    return ha_metadata, [_row_for_import(row) for row in rows]
+
+
+def restore(client: HomeAssistantClient, backup: dict, log_file: Path | None = None, recorder: Path | None = None) -> dict:
+    """Replaces the backup's period with its rows, so hours it had no row for end up empty.
+
+    With the recorder's database, the period's 5-minute rows and recorded states are put back from the backup too.
+    The log entry is appended to log_file, if given, and returned.
+    """
+    if recorder is not None and "recorder" not in backup:
+        raise RecorderError(f"{backup_id(backup)} was exported without the recorder's database")
+    replace_period(client, backup)
+    if recorder is not None:
+        restore_snapshot(recorder, backup["recorder"], cleared_until=datetime.fromisoformat(backup["period_end"]))
+    log_entry = {
+        "time": datetime.now(timezone.utc).isoformat(),
+        "action": "restore",
+        "statistic_id": backup["statistic_id"],
+        "period_start": backup["period_start"],
+        "period_end": backup["period_end"],
+        "row_count": len(backup["rows"]),
+        "backup": backup_id(backup),
+    }
+    if backup["metadata"]["name"] is None:
+        log_entry["name_changed"] = {"from": None, "to": backup["statistic_id"]}
+    if log_file is not None:
+        with Path(log_file).open("a") as file:
+            file.write(json.dumps(log_entry) + "\n")
+    return log_entry
+
+
+def replace_period(client: HomeAssistantClient, backup: dict):
+    """Clears the backup's period, hourly and 5-minute rows, then imports its rows."""
+    statistic_id = backup["statistic_id"]
+    require_range_clear(client, statistic_id)
+    metadata = _spook_metadata(backup)
+    start = datetime.fromisoformat(backup["period_start"])
+    first_hour = start.replace(minute=0, second=0, microsecond=0)
+    if first_hour != start:
+        first_hour += timedelta(hours=1)
+    client.clear_statistics(statistic_id, first_hour, datetime.fromisoformat(backup["period_end"]))
+    if backup["rows"]:
+        client.import_statistics(metadata, [_spook_row(row) for row in backup["rows"]])
+
+
+def _spook_metadata(backup: dict) -> dict:
+    """Spook takes has_mean, not mean_type, and imports has_mean as an arithmetic mean."""
+    metadata = dict(backup["metadata"])
+    mean_type = metadata.pop("mean_type")
+    if mean_type == CIRCULAR_MEAN:
+        raise UnsupportedStatisticError(
+            f"{backup['statistic_id']} has a circular mean, which Spook would import as arithmetic"
+        )
+    return metadata | {"has_mean": mean_type != 0}
+
+
+def _spook_row(row: dict) -> dict:
+    """Spook rejects null for every field except last_reset; leaving them out means the same."""
+    return {field: value for field, value in row.items() if value is not None}
+
+
+def _row_for_import(row: dict) -> dict:
+    return (
+        {"start": _from_milliseconds(row["start"])}
+        | {field: row.get(field) for field in ROW_FIELDS}
+        | {"last_reset": _from_milliseconds(row["last_reset"]) if row.get("last_reset") is not None else None}
+    )
+
+
+def _from_milliseconds(timestamp: float) -> str:
+    return datetime.fromtimestamp(timestamp / 1000, timezone.utc).isoformat()

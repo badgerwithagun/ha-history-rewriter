@@ -1,0 +1,46 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "History Rewriter",
+        "description": "Adds actions that replay a template sensor over its history. There is nothing to configure."
+      }
+    }
+  },
+  "services": {
+    "backtest": {
+      "name": "Backtest",
+      "description": "Replays a template sensor over a past period and compares the result with its recorded history. Changes nothing.",
+      "fields": {
+        "entity_id": {
+          "name": "Sensor",
+          "description": "The template sensor to replay, as it is defined now unless a template is given."
+        },
+        "start": {
+          "name": "Start",
+          "description": "Where the period starts. By default, the first hour the sensor has statistics for."
+        },
+        "end": {
+          "name": "End",
+          "description": "Where the period ends. By default, the start of this hour."
+        },
+        "template": {
+          "name": "Template",
+          "description": "A changed definition to replay in place of the sensor's own, as YAML under template: in configuration.yaml. Put {raw_start} before it and {raw_end} after it, or Home Assistant renders its templates first."
+        },
+        "settings": {
+          "name": "Settings",
+          "description": "Entities to hold at a state, as a mapping of entity ID to state, or a list of them with optional from and until."
+        },
+        "compare_with": {
+          "name": "Compare with",
+          "description": "Another statistic to compare with, in place of the sensor's own."
+        },
+        "statistics_only": {
+          "name": "Statistics only",
+          "description": "Replay hourly statistics even where the inputs' recorded states are kept."
+        }
+      }
+    }
+  }
+}
