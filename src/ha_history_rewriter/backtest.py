@@ -706,33 +706,40 @@ def _number(state) -> float | None:
 
 
 def _clock_fire_times(trigger: dict, start: datetime, end: datetime, time_zone: ZoneInfo) -> Iterator[datetime]:
-    """Every time a time or time_pattern trigger fires from start until end, in order and in the time zone."""
-    minute = start.replace(second=0, microsecond=0)
-    seconds_of = _seconds_fired_in_minute(trigger)
-    while minute < end:
-        local_minute = minute.astimezone(time_zone)
-        fire_times = (local_minute.replace(second=second) for second in seconds_of(local_minute))
-        yield from (at for at in fire_times if start <= at < end)
-        minute += timedelta(minutes=1)
+    """Every time a time or time_pattern trigger fires from start until end, in order and in the time zone.
+
+    It steps by a quarter of an hour, as time zones are whole quarters from UTC and change their clocks on one.
+    """
+    times_in_hour = _times_fired_in_hour(trigger)
+    quarter = start.replace(minute=start.minute // 15 * 15, second=0, microsecond=0)
+    while quarter < end:
+        local = quarter.astimezone(time_zone)
+        for minute, second in times_in_hour(local):
+            at = local.replace(minute=minute, second=second)
+            if local.minute <= minute < local.minute + 15 and start <= at < end:
+                yield at
+        quarter += timedelta(minutes=15)
 
 
-def _seconds_fired_in_minute(trigger: dict) -> Callable[[datetime], list[int]]:
-    """Gives the seconds of a local minute that a time or time_pattern trigger fires at."""
+def _times_fired_in_hour(trigger: dict) -> Callable[[datetime], list[tuple[int, int]]]:
+    """Gives the minutes and seconds of a local hour that a time or time_pattern trigger fires at, in order."""
     if trigger["trigger"] == "time":
         times = sorted({_time_of_day(at) for at in _as_list(trigger["at"])})
         weekdays = _as_list(trigger.get("weekday", list(WEEKDAYS)))
         return lambda local: [
-            second for hour, minute, second in times
-            if (hour, minute) == (local.hour, local.minute) and WEEKDAYS[local.weekday()] in weekdays
+            (minute, second) for hour, minute, second in times
+            if hour == local.hour and WEEKDAYS[local.weekday()] in weekdays
         ]
     # As Home Assistant does, a unit left out under a larger one given is 0
     hours = trigger.get("hours")
     minutes = trigger.get("minutes", 0 if hours is not None else None)
     seconds = trigger.get("seconds", 0 if minutes is not None else None)
-    matching_seconds = [second for second in range(60) if _pattern_matches(seconds, second)]
-    return lambda local: (
-        matching_seconds if _pattern_matches(minutes, local.minute) and _pattern_matches(hours, local.hour) else []
-    )
+    times_in_hour = [
+        (minute, second)
+        for minute in range(60) if _pattern_matches(minutes, minute)
+        for second in range(60) if _pattern_matches(seconds, second)
+    ]
+    return lambda local: times_in_hour if _pattern_matches(hours, local.hour) else []
 
 
 def _change_time(change: StateChange) -> datetime:
