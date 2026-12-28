@@ -15,6 +15,7 @@ from .ha_history_rewriter.backup import (
     PendingLog, UnreadableFileError, append_to_log, backup_id, export_statistic, is_states_only, read_backups, read_log,
     restore, write_backup,
 )
+from .ha_history_rewriter.hours import on_the_hour
 from .ha_history_rewriter.reader import UnknownStatisticError, first_hour
 from .ha_history_rewriter.recorder import RecorderError, RecorderTables, is_first_format, saved_snapshot
 from .ha_history_rewriter.remap import RemapPlan, RemapResult, apply_remap, plan_remap, preview_remap
@@ -95,9 +96,8 @@ class RunFolder:
             end = end or (datetime.now(timezone.utc) - COMPILED_AFTER).replace(minute=0, second=0, microsecond=0)
             if (start := start or first_hour(writer, statistic_id, end)) is None:
                 raise UnknownStatisticError(f"{statistic_id} has no statistics before {end.isoformat()}: give a start")
-            for name, at in (("start", start), ("end", end)):
-                if at != at.replace(minute=0, second=0, microsecond=0):
-                    raise RewriteError(f"The period's {name} must be on the hour, as statistics are hourly, not {at}")
+            start = on_the_hour("The period's start", start, RewriteError)
+            end = on_the_hour("The period's end", end, RewriteError)
             if start >= end:
                 raise RewriteError(f"The period's start, {start.isoformat()}, must be before its end, {end.isoformat()}")
             backup = export_statistic(writer, statistic_id, start, end, writer.tables)

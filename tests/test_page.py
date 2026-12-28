@@ -582,3 +582,41 @@ def test_a_run_is_undone_from_the_backups(home_assistant, page):
     page.locator("#confirm").click()
     expect(newest).to_contain_text("Rewrite, undone")
     assert hourly_means(home_assistant) == pytest.approx(RECORDED)
+
+
+def test_a_day_can_be_chosen_where_hours_start_at_half_past(home_assistant, page):
+    def set_time_zone(name):
+        home_assistant.run(home_assistant.hass.config.async_update(time_zone=name))
+
+    set_time_zone("Asia/Kolkata")
+    try:
+        page.page.reload()
+        choose_sensor(page, "Heat output")
+        page.get_by_text("Part of it").click()
+        expect(page.get_by_text("At 30 minutes past").first).to_be_visible()
+        choose_date(page, HOURS[-1].astimezone(ZoneInfo("Asia/Kolkata")))
+        preview(page, "Heat output")
+        expect(page.locator("#write")).to_be_visible()
+    finally:
+        set_time_zone(TIME_ZONE)
+
+
+@pytest.mark.parametrize("date, time_zone, first_time", [
+    ("2026-11-27", "Europe/Lisbon", "00:00:00"),
+    ("2026-11-27", "Asia/Kolkata", "00:30:00"),
+    ("2026-11-27", "Asia/Kathmandu", "00:45:00"),
+    ("2026-01-15", "Australia/Lord_Howe", "00:00:00"),
+    ("2026-06-15", "Australia/Lord_Howe", "00:30:00"),
+    # The clock goes back half an hour at 02:00
+    ("2026-04-05", "Australia/Lord_Howe", "00:00:00"),
+])
+def test_a_day_starts_at_its_own_first_hour(page, date, time_zone, first_time):
+    expect(page.get_by_text("Recalculate", exact=True).first).to_be_visible()
+    assert page.page.evaluate(
+        """async ([date, timeZone]) => {
+            const { panels } = document.querySelector("home-assistant").hass;
+            const { module_url } = panels["history-rewriter"].config._panel_custom;
+            return (await import(module_url)).firstTimeOf(date, timeZone);
+        }""",
+        [date, time_zone],
+    ) == first_time

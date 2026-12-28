@@ -107,7 +107,7 @@ Times are ISO-8601, in UTC unless they carry an offset. A period's end is exclus
 
 ## Settings
 
-A settings file holds entities at states. It's YAML of `entity_id: state`, held for the whole period, or a list of such sections, each with an optional `from` and `until`. Those are ISO-8601 on the hour, and `until` is exclusive. Any other key must be an entity ID.
+A settings file holds entities at states. It's YAML of `entity_id: state`, held for the whole period, or a list of such sections, each with an optional `from` and `until`. Those are ISO-8601 on the hour in UTC, and `until` is exclusive. Any other key must be an entity ID.
 
 ```yaml
 - until: 2026-06-01T12:00
@@ -242,13 +242,13 @@ After changing a template sensor's definition, `rewrite --sensor` restates its w
 
 It writes the backtest's report to standard output, whose new rows, sums included, are the ones it writes. Without `--write` it is a dry run. On standard error it says how many hours are overwritten, added, or cleared because the replay leaves them blank, how far later sums shift, and anything `--write` would refuse.
 
-- **Period:** its start and end must be on the hour. A period ending less than 15 minutes ago, while the recorder may still be compiling its last hour, ends at the hour before instead, and the output says so.
+- **Period:** its start and end must be on the hour in UTC, as Home Assistant's statistics are. In India, for example, that is at half past. A period ending less than 15 minutes ago, while the recorder may still be compiling its last hour, ends at the hour before instead, and the output says so.
 - **To now:** with the recorder's database and no `--end`, the run goes to now. Hourly rows are replaced up to the last hour the recorder has compiled, and 5-minute rows and states up to the last 5 minutes it has compiled. The replay can take minutes, and the recorder goes on compiling 5-minute rows from the live sensor meanwhile: their sums are shifted to carry on from the replay's last one. So change the sensor's definition first, then run the rewrite. A write is refused in the last 10 minutes of an hour, before the recorder compiles that hour.
 - **Circular means:** a sensor whose statistics have a circular mean, such as a wind direction, is refused, as the replay's means are arithmetic.
 - **Order of writes:** for each statistic, the period's rows are written to the backup file, the log entry is written, later sums are shifted (see Sums below), the period's hourly and 5-minute rows are cleared with `recorder/clear_statistics`, and the replayed rows are imported, 1,000 at a time.
 - **Log entry:** it names the backup by its statistic and `exported_at`, the period, the row count, the SHA-256 of the template file, and the hours that were new and that were cleared.
 - **Sums:** the new sum carries on from the last row before the period, as the recorder's does, or from 0 if there is none. Home Assistant measures each hour's change from the previous row it has, so a blank hour's change counts in the next hour written. Rows after the period carried on from the last old sum up to the last hour written. They are shifted to carry on from the new sum instead, through `recorder/adjust_sum_statistics`, which also shifts the 5-minute rows the recorder carries the sum on from, so the next hours compiled carry on without a jump. Each shift is logged as `sum_adjusting` before it's made, and `sum_adjusted` or `sum_adjust_failed` after, so undo knows which were made.
-- **Utility meters** (`--utility-meter STATISTIC_ID[:CYCLE]`): replaces the same period of a utility meter of the sensor, with its own line in the backup file and its own log entry. Its sum rises with each rise of the new sum. Its state resets at the start of each `hourly`, `daily`, `weekly`, `monthly`, `quarterly` or `yearly` cycle, in Home Assistant's time zone. Offsets and cron patterns aren't emulated.
+- **Utility meters** (`--utility-meter STATISTIC_ID[:CYCLE]`): replaces the same period of a utility meter of the sensor, with its own line in the backup file and its own log entry. Its sum rises with each rise of the new sum. Its state resets at the start of each `hourly`, `daily`, `weekly`, `monthly`, `quarterly` or `yearly` cycle, in Home Assistant's time zone. Where hours start at half past, a reset at midnight takes effect in the hour from 00:30. Offsets and cron patterns aren't emulated.
 - **Energy costs** (`--energy-cost STATISTIC_ID:PRICE` or `STATISTIC_ID:PRICE_SENSOR`): replaces the same period of the Energy dashboard's cost sum for the sensor, with its own line in the backup file and its own log entry. Its sum changes by the price times each hour's change in the new sum. A fixed price is per the sensor's statistic unit. A price sensor's hourly means price each hour: Home Assistant prices each change at the price at that moment, so in an hour when the price changed, the hourly mean is an approximation. The price sensor's unit must be per the sensor's own, such as `€/kWh` for a sensor in `kWh`, as the tool doesn't convert units. A run is refused if the price sensor has no statistics, or has no price for an hour in which the new sum changed. A dry run lists these refusals, pricing missing hours at 0. To price a past period, backfill the price sensor first, for example by rewriting it with settings that hold its price helper at each price.
 - **Recorder** (`--recorder-db PATH`, by default `home-assistant_v2.db` in `--config-dir` if there is one): the hours replayed from recorded states end up holding the replay's 5-minute rows and states. See [The recorder's database](#the-recorders-database). Without it, the period's 5-minute statistics are left empty, and recorded states keep the old values until they are purged.
 
@@ -282,7 +282,7 @@ Converts a measurement's history through a table of old values and new ones. Use
 - **Table:** a CSV of `old,new` per line, old values increasing. A header line, and lines starting with `#`, are skipped. Values between points are joined by straight lines. Values outside the table take its end values, and the output counts them.
 - **Measurement:** each hourly row's mean, min and max are converted. The mean of converted values isn't exactly the converted mean. Where the table is close to straight over an hour's range, the difference is small.
 - **Sums** (`--sum`, repeatable): totals that count the measurement's changes, such as the amount used and its cost. Each hour's change is scaled by the table's slope across that hour's min and max, or at its mean if they're equal. Later rows carry on from the new sum, shifted with `recorder/adjust_sum_statistics` as in a rewrite. States are left alone, so a meter carries on from its own state.
-- **Period:** `--start` and `--end`, on the hour. An end must be at least 15 minutes ago. By default, the period runs from the measurement's first hour to now with the recorder's database. Without the database, it runs to the start of the last hour that ended 15 minutes ago.
+- **Period:** `--start` and `--end`, on the hour in UTC. An end must be at least 15 minutes ago. By default, the period runs from the measurement's first hour to now with the recorder's database. Without the database, it runs to the start of the last hour that ended 15 minutes ago.
 - **Recorder** (`--recorder-db PATH`, by default `home-assistant_v2.db` in `--config-dir` if there is one): the 5-minute rows of the measurement and the sums, and the measurement's recorded states, are converted to the end of the period. Within a converted hour, 5-minute sum rows scale by that hour's slope, so the hour's last row meets its hourly row. Without it, they keep the old values until they are purged.
 - **To now:** a period to now must be written between the recorder's 5-minute compiles. `--write` waits until 20 seconds after one before connecting, and refuses if the reads take it past 170 seconds. Change the formula straight afterwards, so every later compile, hourly and 5-minute, holds only new values.
 
@@ -391,8 +391,8 @@ ha-history-rewriter rewrite --sensor ENTITY_ID [--template FILE] [--config-dir P
 Replaces a period of a template sensor's statistic with its replay. Without `--write`, a dry run. Writes the backtest's report to standard output, and what it writes or would write to standard error.
 
 - `--sensor`, `--template`, `--config-dir`, `--settings`, `--set`, `--format`, `--statistics-only`: as for `backtest`.
-- `--start TIME`: as for `backtest`, on the hour. Default: the sensor's first hour.
-- `--end TIME`: as for `backtest`, on the hour. An end less than 15 minutes ago is cut back to the hour before. Default: now, with the recorder's database (see [Rewrite](#rewrite)); without it, the start of this hour.
+- `--start TIME`: as for `backtest`, on the hour in UTC. Default: the sensor's first hour.
+- `--end TIME`: as for `backtest`, on the hour in UTC. An end less than 15 minutes ago is cut back to the hour before. Default: now, with the recorder's database (see [Rewrite](#rewrite)); without it, the start of this hour.
 - `--utility-meter STATISTIC_ID[:CYCLE]`: also rewrites a utility meter of the sensor. `CYCLE` is `hourly`, `daily`, `weekly`, `monthly`, `quarterly` or `yearly`; without it, the meter never resets. Repeatable.
 - `--energy-cost STATISTIC_ID:PRICE`: also rewrites the Energy dashboard's cost sum of the sensor, at a fixed price per unit of the sensor. Repeatable.
 - `--energy-cost STATISTIC_ID:PRICE_SENSOR`: as above, priced at each hour's mean of a price sensor.
@@ -412,8 +412,8 @@ Converts a measurement's stored rows through a table of old to new values, with 
 
 - `--table FILE`: CSV of `old,new`, old values increasing. `-` reads standard input. Required.
 - `--sensor ENTITY_ID`: the measurement whose mean, min and max are converted. Required.
-- `--start TIME`: ISO-8601 time on the hour the period starts. UTC if it has no offset. Default: the measurement's first hour.
-- `--end TIME`: ISO-8601 time on the hour the period ends, exclusive, at least 15 minutes ago. Default: now, with the recorder's database; without it, the start of the last hour that ended 15 minutes ago.
+- `--start TIME`: ISO-8601 time the period starts, on the hour in UTC. UTC if it has no offset. Default: the measurement's first hour.
+- `--end TIME`: ISO-8601 time the period ends, on the hour in UTC, exclusive, at least 15 minutes ago. Default: now, with the recorder's database; without it, the start of the last hour that ended 15 minutes ago.
 - `--sum STATISTIC_ID`: a total that counts the measurement's changes. Each hour's change is scaled by the table's slope. Repeatable.
 - `--config-dir PATH`: Home Assistant's config folder, where the recorder's database is found. Default: `$HA_CONFIG_DIR`, or `/config`.
 - `--recorder-db PATH`: the recorder's `home-assistant_v2.db`. Also converts the 5-minute rows and recorded states, and lets the run go to now. Default: `home-assistant_v2.db` in `--config-dir`, if there is one.
@@ -543,7 +543,7 @@ response_variable: remap
 
 - **`table`:** what the command line's CSV file holds, an old value and its new one on each line.
 - **`sums`:** the totals that count the measurement's changes, as `--sum` takes.
-- **Period:** optional `start` and `end`, on the hour. Without `end`, it runs to now, at any time in the hour. Change the sensor's formula straight afterwards, because values recorded in between are still the old formula's.
+- **Period:** optional `start` and `end`, on the hour in UTC. Without `end`, it runs to now, at any time in the hour. Change the sensor's formula straight afterwards, because values recorded in between are still the old formula's.
 - **Response:** `backup`, the name to give `undo`; `hourly_end` and `recent_end`, where the converted hourly statistics end, and where the 5-minute statistics and states do; and `statistics`, with the rows and states converted in each, and the values outside the table. A dry run lists in `refusals` why a write would be refused.
 - **All or nothing:** as for a rewrite, on the same versions of the recorder's tables.
 
@@ -557,6 +557,6 @@ data:
 
 - **Folder:** backups, and the log `undo` reads, `rewrites.jsonl`, are in `history_rewriter` in Home Assistant's config folder. To choose another, use **Configure** under Settings > Devices & services > History Rewriter. The files are the command line's, so either can undo the other's runs. For the integration to undo the command line's, choose the folder that holds them, with the log named `rewrites.jsonl`.
 - **`undo`** takes a `backup` name from a rewrite or remap, and puts back everything that run replaced.
-- **`export`** takes a `statistic_id`, and optional `start` and `end` on the hour. It saves the hourly statistics with the recorded states and 5-minute statistics, by default from the first hour to the last whole one. It responds with the `backup` name.
+- **`export`** takes a `statistic_id`, and optional `start` and `end` on the hour in UTC. It saves the hourly statistics with the recorded states and 5-minute statistics, by default from the first hour to the last whole one. It responds with the `backup` name.
 - **`restore`** takes a `backup` name, and replaces its period with what it holds. It first saves what is there now as another backup, named in `replaced`: restore that one to go back. It refuses if the statistic's unit has changed since the backup was made.
 - **Moving history to another sensor:** edit the backup as [above](#moving-history-to-another-sensor). Only its hourly statistics are restored, as its recorded states are the old sensor's. The new sensor must have statistics of its own already.

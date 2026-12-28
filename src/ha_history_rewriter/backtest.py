@@ -3,7 +3,7 @@
 import csv
 import math
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import TextIO
@@ -209,7 +209,7 @@ class _Replay:
         """Render at each change or clock time a trigger fires at; the output holds its value from before start."""
         timeline = [(start, _number(self._this.state))]
         clock_times = {
-            index: set(_clock_fire_times(trigger, start, end, self._time_zone))
+            index: {at.astimezone(timezone.utc) for at in _clock_fire_times(trigger, start, end, self._time_zone)}
             for index, trigger in enumerate(self._sensor.triggers)
             if trigger["trigger"] != "state"
         }
@@ -300,7 +300,10 @@ class _Replay:
                     from_value = None if previous_hour is None else self._inputs.value(entity_id, previous_hour)
                     if to_value != from_value and _state_change_matches(trigger, from_value, to_value):
                         return _state_trigger_data(index, trigger, entity_id, from_value, to_value), hour
-            elif (fired_at := _clock_trigger_time(trigger, hour.astimezone(self._time_zone))) is not None:
+            elif fired_at := next(
+                _clock_fire_times(trigger, hour, hour + timedelta(hours=1), self._time_zone), None
+            ):
+                # Inputs are hourly, so a trigger that fires several times in an hour is rendered once, at the first
                 return _clock_trigger_data(index, trigger, fired_at), fired_at
         return None
 
@@ -702,33 +705,41 @@ def _number(state) -> float | None:
         return None
 
 
-def _clock_fire_times(trigger: dict, start: datetime, end: datetime, time_zone: ZoneInfo) -> list[datetime]:
-    """Every time a time or time_pattern trigger fires from start until end, in UTC."""
-    fire_times = []
-    hour = start.replace(minute=0, second=0, microsecond=0)
-    while hour < end:
-        local_hour = hour.astimezone(time_zone)
-        if trigger["trigger"] == "time":
-            if WEEKDAYS[local_hour.weekday()] in _as_list(trigger.get("weekday", list(WEEKDAYS))):
-                fire_times += [
-                    local_hour.replace(minute=minute, second=second)
-                    for at_hour, minute, second in (_time_of_day(at) for at in _as_list(trigger["at"]))
-                    if at_hour == local_hour.hour
-                ]
-        else:
-            hours = trigger.get("hours")
-            minutes = trigger.get("minutes", 0 if hours is not None else None)
-            seconds = trigger.get("seconds", 0 if minutes is not None else None)
-            if _pattern_matches(hours, local_hour.hour):
-                fire_times += [
-                    local_hour.replace(minute=minute, second=second)
-                    for minute in range(60)
-                    if _pattern_matches(minutes, minute)
-                    for second in range(60)
-                    if _pattern_matches(seconds, second)
-                ]
-        hour += timedelta(hours=1)
-    return sorted(at.astimezone(timezone.utc) for at in fire_times if start <= at < end)
+def _clock_fire_times(trigger: dict, start: datetime, end: datetime, time_zone: ZoneInfo) -> Iterator[datetime]:
+    """Every time a time or time_pattern trigger fires from start until end, in order and in the time zone.
+
+    It steps by a quarter of an hour, as time zones are whole quarters from UTC and change their clocks on one.
+    """
+    times_in_hour = _times_fired_in_hour(trigger)
+    quarter = start.replace(minute=start.minute // 15 * 15, second=0, microsecond=0)
+    while quarter < end:
+        local = quarter.astimezone(time_zone)
+        for minute, second in times_in_hour(local):
+            at = local.replace(minute=minute, second=second)
+            if local.minute <= minute < local.minute + 15 and start <= at < end:
+                yield at
+        quarter += timedelta(minutes=15)
+
+
+def _times_fired_in_hour(trigger: dict) -> Callable[[datetime], list[tuple[int, int]]]:
+    """Gives the minutes and seconds of a local hour that a time or time_pattern trigger fires at, in order."""
+    if trigger["trigger"] == "time":
+        times = sorted({_time_of_day(at) for at in _as_list(trigger["at"])})
+        weekdays = _as_list(trigger.get("weekday", list(WEEKDAYS)))
+        return lambda local: [
+            (minute, second) for hour, minute, second in times
+            if hour == local.hour and WEEKDAYS[local.weekday()] in weekdays
+        ]
+    # As Home Assistant does, a unit left out under a larger one given is 0
+    hours = trigger.get("hours")
+    minutes = trigger.get("minutes", 0 if hours is not None else None)
+    seconds = trigger.get("seconds", 0 if minutes is not None else None)
+    times_in_hour = [
+        (minute, second)
+        for minute in range(60) if _pattern_matches(minutes, minute)
+        for second in range(60) if _pattern_matches(seconds, second)
+    ]
+    return lambda local: times_in_hour if _pattern_matches(hours, local.hour) else []
 
 
 def _change_time(change: StateChange) -> datetime:
@@ -889,28 +900,6 @@ def _strings(value) -> list[str]:
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 
-def _clock_trigger_time(trigger: dict, local_hour: datetime) -> datetime | None:
-    """When a time or time_pattern trigger first fires in the given local hour, if it does.
-
-    Inputs are hourly, so a trigger that fires several times in an hour is rendered once, at its first firing.
-    """
-    if trigger["trigger"] == "time":
-        if WEEKDAYS[local_hour.weekday()] not in _as_list(trigger.get("weekday", list(WEEKDAYS))):
-            return None
-        times = sorted(_time_of_day(at) for at in _as_list(trigger["at"]))
-        for hour, minute, second in times:
-            if hour == local_hour.hour:
-                return local_hour.replace(minute=minute, second=second)
-        return None
-    # As Home Assistant does, a unit left out under a larger one given is 0
-    hours = trigger.get("hours")
-    minutes = trigger.get("minutes", 0 if hours is not None else None)
-    seconds = trigger.get("seconds", 0 if minutes is not None else None)
-    if not _pattern_matches(hours, local_hour.hour):
-        return None
-    return local_hour.replace(minute=_first_match(minutes), second=_first_match(seconds))
-
-
 def _as_list(value) -> list:
     return value if isinstance(value, list) else [value]
 
@@ -926,11 +915,6 @@ def _pattern_matches(pattern, value: int) -> bool:
     if isinstance(pattern, str) and pattern.startswith("/"):
         return value % int(pattern[1:]) == 0
     return value == int(pattern)
-
-
-def _first_match(pattern) -> int:
-    """The first minute or second that a time pattern matches: every pattern but a number matches 0."""
-    return int(pattern) if pattern is not None and pattern != "*" and not str(pattern).startswith("/") else 0
 
 
 def _new_row(renderings: dict[str, float]) -> dict:

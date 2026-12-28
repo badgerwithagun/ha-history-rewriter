@@ -1,5 +1,6 @@
 import pytest
 
+from fake_home_assistant import FakeHomeAssistant
 from ha_history_rewriter.backtest import SettingsSection
 from test_backtest import SCALED_DISTANCE, hourly, hourly_totals, measurement, read_csv, run_backtest, total, utc
 
@@ -330,3 +331,24 @@ def test_several_held_inputs_share_one_warning(home_assistant, tmp_path, offset_
         "input_number.scale": {"state": "10", "recorded_from": "2026-11-27T10:30:00+00:00"},
     }
     assert "Held inputs" not in result.html_report()
+
+
+def test_a_trigger_in_the_last_half_hour_fires_where_hours_start_at_half_past(tmp_path):
+    with FakeHomeAssistant(time_zone="Asia/Kolkata") as home_assistant:
+        home_assistant.set_state("sensor.mode", "a")
+        home_assistant.add_history("sensor.mode", [("2026-11-27T08:50:00+00:00", "a")])
+        result = run_backtest(
+            home_assistant, tmp_path,
+            """
+            - triggers:
+                - trigger: time
+                  at: ["14:45", "15:15"]
+              sensor:
+                - name: Minute it last fired
+                  state: "{{ now().minute + (0 if states('sensor.mode') else 1) }}"
+            """,
+            utc(2026, 11, 27, 9), utc(2026, 11, 27, 10),
+        )
+    # From 14:30 to 15:30 in India, so 45 for half an hour, then 15
+    [row] = read_csv(result)
+    assert (float(row["new_max"]), float(row["new_min"])) == (45.0, 15.0)

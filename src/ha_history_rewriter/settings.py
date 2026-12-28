@@ -6,6 +6,7 @@ from datetime import date, datetime, time, timezone, tzinfo
 import yaml
 
 from .backtest_errors import SettingsError
+from .hours import on_the_hour
 
 
 @dataclass(frozen=True)
@@ -64,10 +65,8 @@ def _utc_time(value, name: str, time_zone: tzinfo) -> datetime | None:
             parsed = datetime.fromisoformat(str(value))
         except ValueError:
             raise SettingsError(f"A settings section's {name} must be an ISO-8601 time, not {value!r}") from None
-    parsed = (parsed if parsed.tzinfo else parsed.replace(tzinfo=time_zone)).astimezone(timezone.utc)
-    if parsed != parsed.replace(minute=0, second=0, microsecond=0):
-        raise SettingsError(f"A settings section's {name} must be on the hour, as the replay steps hourly, not {parsed}")
-    return parsed
+    parsed = parsed if parsed.tzinfo else parsed.replace(tzinfo=time_zone)
+    return on_the_hour(f"A settings section's {name}", parsed, SettingsError)
 
 
 def _as_state(value) -> str:

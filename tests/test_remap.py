@@ -1,6 +1,7 @@
 import json
 import sqlite3
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -116,12 +117,21 @@ def test_undo_puts_back_the_hours_and_the_later_sums(level, tmp_path):
 
 @pytest.mark.parametrize("period_end, now, recorder, message", [
     (at(12), at(12, 10), None, "must end by"),
-    (at(11, 30), at(13), None, "on the hour"),
+    (at(11, 30), at(13), None, "on the hour.* or left out to run to now"),
     (None, at(12, 1), None, "--recorder-db"),
 ])
 def test_refuses_a_period_it_cant_restate(level, tmp_path, period_end, now, recorder, message):
     with pytest.raises(RemapError, match=message):
         run_remap(level, tmp_path, period_end, now, recorder=recorder)
+
+
+def test_hours_that_start_at_half_past_in_the_time_zone_are_remapped(level, tmp_path):
+    india = ZoneInfo("Asia/Kolkata")
+    run_remap(level, tmp_path, datetime(2026, 11, 27, 16, 30, tzinfo=india), write=True)
+    assert column(level, "sensor.level", "mean") == [180.0, 140.0, 50.0]
+
+    with pytest.raises(RemapError, match="end must be on the hour in UTC"):
+        run_remap(level, tmp_path, datetime(2026, 11, 27, 16, tzinfo=india))
 
 
 def test_a_sum_named_twice_is_scaled_once(level, tmp_path):
