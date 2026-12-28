@@ -10,7 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .ha_history_rewriter.backup import (
-    PendingLog, UnreadableFileError, append_to_log, export_statistic, read_backups, read_log, restore, write_backup,
+    PendingLog, UnreadableFileError, append_to_log, backup_id, export_statistic, read_backups, read_log, restore,
+    write_backup,
 )
 from .ha_history_rewriter.reader import UnknownStatisticError, first_hour
 from .ha_history_rewriter.recorder import RecorderError, RecorderTables, is_first_format, saved_snapshot
@@ -151,8 +152,12 @@ class RunFolder:
                 # Only a committed run's entries are logged, and the crash cut them short
                 append_to_log(self._log, *last["entries"][len(logged):])
             return
+        remap_backups = {entry.get("backup") for entry in [*entries, *last["entries"]] if entry["action"] == "remap"}
         try:
-            held = [_holds(writer, backup) for backup in self._backups(last["file"])]
+            held = [
+                _holds(writer, backup, made_by_remap=backup_id(backup) in remap_backups)
+                for backup in self._backups(last["file"])
+            ]
         except (RewriteError, RecorderError, UnknownStatisticError, UnreadableFileError):
             held = [None]
         holds_backups = False if False in held else None if None in held else True
@@ -210,7 +215,7 @@ def _entry(action: str, **fields) -> dict:
     return {"time": datetime.now(timezone.utc).isoformat(), "action": action} | fields
 
 
-def _holds(writer: SessionWriter, backup: dict) -> bool | None:
+def _holds(writer: SessionWriter, backup: dict, made_by_remap: bool) -> bool | None:
     """Whether the history is as the backup has it. None if it can't be told, as some has been purged since."""
     start, end = (datetime.fromisoformat(backup[time]) for time in ("period_start", "period_end"))
     if export_statistic(writer, backup["statistic_id"], start, end)["rows"] != backup["rows"]:
@@ -219,10 +224,11 @@ def _holds(writer: SessionWriter, backup: dict) -> bool | None:
         return True
     saved = saved_snapshot(writer.tables, backup)
     current = writer.tables.snapshot(saved.statistic_id, saved.start, saved.end)
-    exported_at = datetime.fromisoformat(backup["exported_at"]).timestamp()
-    # A remap to now ends within 5 minutes that the recorder compiles later
-    for snapshot in (saved, current):
-        snapshot.five_minute_rows = [row for row in snapshot.five_minute_rows if row["created_ts"] <= exported_at]
+    if made_by_remap:
+        # A remap to now ends within 5 minutes that the recorder compiles later
+        exported_at = datetime.fromisoformat(backup["exported_at"]).timestamp()
+        for snapshot in (saved, current):
+            snapshot.five_minute_rows = [row for row in snapshot.five_minute_rows if row["created_ts"] <= exported_at]
     purged = False
     for name, columns in (
         ("states", ("last_updated_ts", "state")),

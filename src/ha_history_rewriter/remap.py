@@ -272,12 +272,12 @@ def apply_remap(
 ) -> RemapResult:
     """A plan made with the recorder's tables needs a writer that has them.
 
-    before_writing is called once everything is backed up, and can still refuse.
+    before_writing is called once everything is backed up, and can still refuse: nothing is logged by then.
     """
     if writer.tables is None and any(statistic.five_minute_rows or statistic.states for statistic in plan.statistics):
         raise RemapError("The plan holds 5-minute rows and states too: give the recorder's database")
     measurement_id = plan.statistics[0].statistic_id
-    writes, backups = [], {}
+    writes, backups, log_entries = [], {}, []
     for statistic in plan.statistics:
         saved = export_statistic(writer, statistic.statistic_id, plan.period_start, plan.hourly_end)
         if writer.tables is not None:
@@ -292,10 +292,11 @@ def apply_remap(
         }
         if statistic.statistic_id != measurement_id:
             entry["derived_from"] = measurement_id
-        append_to_log(log_file, entry)
+        log_entries.append(entry)
         writes.append(statistic.outcome(backup_id(saved)))
 
     before_writing()
+    append_to_log(log_file, *log_entries)
     recorder_seconds = None
     if writer.tables is not None:
         recorder_seconds = writer.tables.update(

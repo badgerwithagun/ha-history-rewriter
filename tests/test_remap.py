@@ -193,6 +193,21 @@ def test_a_period_to_now_is_written_only_between_the_recorders_compiles(level, t
     assert not level.imports
 
 
+def test_a_remap_refused_after_its_backups_isnt_logged(level, tmp_path, recorder):
+    backups = tmp_path / "backups.jsonl"
+
+    def clock():
+        return at(12, 4) if backups.exists() and backups.stat().st_size else at(12, 1)
+
+    with HomeAssistantClient.connect(level.url, "valid-token") as client, backups.open("w", buffering=1) as backup, \
+            pytest.raises(RewriteError, match="5-minute boundary"):
+        remap(
+            client, DOUBLE, "sensor.level", at(9), sums=["sensor.used"], recorder=recorder, write=True,
+            backup=backup, log_file=tmp_path / "rewrites.jsonl", clock=clock,
+        )
+    assert backups.read_text() and not (tmp_path / "rewrites.jsonl").exists()
+
+
 def test_waits_for_a_write_window_with_time_left_in_it():
     assert seconds_until_write_window(at(12, 0, 30)) == 0
     assert seconds_until_write_window(at(12, 0, 5)) == 15

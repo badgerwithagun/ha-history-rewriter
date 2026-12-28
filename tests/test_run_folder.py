@@ -163,6 +163,19 @@ def test_a_run_that_changed_only_states_and_5_minute_rows_before_a_crash_can_be_
     assert (states, five_minute_rows, hours) == (*before[:2], pytest.approx(before[2]))
 
 
+def test_a_rewrite_of_rows_compiled_as_it_was_made_can_be_undone_after_a_crash(runs, database, tmp_path):
+    plan = plan_that_keeps_the_hourly_sums()
+    same_states = dataclasses.replace(plan.replayed_states, timeline=[(NINE, 1.0), (ELEVEN, 2.1)])
+    name, _ = runs.rewrite(dataclasses.replace(plan, replayed_states=same_states))
+    die_around_the_commit(tmp_path)
+    with sqlite3.connect(database) as connection:
+        connection.execute("update statistics_short_term set created_ts = ?", (time.time() + 5,))
+
+    runs.undo(name)
+
+    assert logged_actions(tmp_path)[:2] == ["committing", "rewrite"]
+
+
 @pytest.mark.parametrize("purge, outcome", [
     ("select 1", "rolled_back"),
     ("delete from states where state_id = 1", "outcome_unknown"),
