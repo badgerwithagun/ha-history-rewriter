@@ -1,0 +1,269 @@
+"""The integration's writer: the recorder's own session and tables, with everything a run writes in one transaction."""
+
+from collections.abc import Callable, Iterable
+from contextlib import contextmanager, nullcontext
+from datetime import datetime
+
+from homeassistant.components.recorder.db_schema import (
+    StateAttributes, States, StatesMeta, Statistics, StatisticsMeta, StatisticsShortTerm,
+)
+from homeassistant.const import __version__
+from homeassistant.util.collection import chunked_or_all
+from sqlalchemy import bindparam, delete, insert, select, update
+from sqlalchemy.orm import Session
+
+from .ha_history_rewriter.backup import UnsupportedStatisticError
+from .ha_history_rewriter.reader import UnknownStatisticError
+from .ha_history_rewriter.recorder import (
+    FIVE_MINUTE_ROWS, HOURLY_ROWS, RecorderTables, Snapshot, Table, first_whole_hour,
+)
+
+MODELS = {
+    model.__tablename__: model.__table__
+    for model in (States, StateAttributes, Statistics, StatisticsShortTerm)
+}
+ROW_COLUMNS = ("mean", "mean_weight", "min", "max", "state", "sum")
+IDS_PER_QUERY = 500
+
+
+class SessionTables(RecorderTables):
+    def __init__(self, session: Session):
+        self._session = session
+
+    def transaction(self):
+        """Part of the session's, which RecorderSessions commits."""
+        return nullcontext()
+
+    def find_statistic(self, statistic_id: str) -> dict | None:
+        table = StatisticsMeta.__table__
+        row = self._session.execute(select(table).where(table.c.statistic_id == statistic_id)).mappings().first()
+        return dict(row) if row else None
+
+    def find_entity(self, entity_id: str) -> int | None:
+        return self._session.scalar(select(StatesMeta.metadata_id).where(StatesMeta.entity_id == entity_id))
+
+    def rows(
+        self, table: Table, metadata_id: int, start: float | None = None, end: float | None = None,
+        *, newest_first: bool = False, limit: int | None = None,
+    ) -> list[dict]:
+        model = MODELS[table.name]
+        at = model.c[table.time_column]
+        query = select(model).where(model.c.metadata_id == metadata_id)
+        if start is not None:
+            query = query.where(at >= start)
+        if end is not None:
+            query = query.where(at < end)
+        query = query.order_by(at.desc() if newest_first else at).limit(limit)
+        return [dict(row) for row in self._session.execute(query).mappings()]
+
+    def rows_by_id(self, table: Table, ids: Iterable[int]) -> dict[int, dict]:
+        model = MODELS[table.name]
+        row_id = model.c[table.id_column]
+        return {
+            row[table.id_column]: dict(row)
+            for chunk in chunked_or_all(list(ids), IDS_PER_QUERY)
+            for row in self._session.execute(select(model).where(row_id.in_(chunk))).mappings()
+        }
+
+    def insert_rows(self, table: Table, rows: list[dict]):
+        model = MODELS[table.name]
+        with_id = [row for row in rows if row.get(table.id_column) is not None]
+        without_id = [row for row in rows if row.get(table.id_column) is None]
+        # A backup can hold columns that only older versions of Home Assistant had
+        for group, columns in (
+            (with_id, model.c.keys()), (without_id, [name for name in model.c.keys() if name != table.id_column])
+        ):
+            if group:
+                self._session.execute(insert(model), [{name: row.get(name) for name in columns} for row in group])
+
+    def update_rows(self, table: Table, rows: list[dict]):
+        model = MODELS[table.name]
+        if rows:
+            columns = [name for name in model.c.keys() if name != table.id_column]
+            self._session.connection().execute(
+                update(model).where(model.c[table.id_column] == bindparam("row_id")).values(
+                    {name: bindparam(f"new_{name}") for name in columns}
+                ),
+                [{"row_id": row[table.id_column]} | {f"new_{name}": row.get(name) for name in columns} for row in rows],
+            )
+
+    def delete_rows(self, table: Table, ids: Iterable[int]):
+        model = MODELS[table.name]
+        if parameters := [{"row_id": row_id} for row_id in ids]:
+            self._session.connection().execute(
+                delete(model).where(model.c[table.id_column] == bindparam("row_id")), parameters
+            )
+
+    def unlink_states(self, state_ids: Iterable[int]):
+        states = MODELS[States.__tablename__]
+        if parameters := [{"row_id": state_id} for state_id in state_ids]:
+            self._session.connection().execute(
+                update(states).where(states.c.old_state_id == bindparam("row_id")).values(old_state_id=None), parameters
+            )
+
+    def add_to_sums(self, table: Table, metadata_id: int, start: float, amount: float):
+        model = MODELS[table.name]
+        self._session.execute(
+            update(model).where(model.c.metadata_id == metadata_id, model.c.start_ts >= start)
+            .values(sum=model.c.sum + amount)
+        )
+
+
+class SessionWriter:
+    """A HistoryWriter. written_metadata_ids gathers the recorder's IDs of the statistics it has written."""
+
+    ha_version = __version__
+
+    def __init__(self, session: Session):
+        self.tables = SessionTables(session)
+        self.written_metadata_ids: set[int] = set()
+
+    def get_statistics_metadata(self, statistic_id: str) -> dict:
+        row = self.tables.find_statistic(statistic_id)
+        if row is None:
+            raise UnknownStatisticError(f"No statistics found for {statistic_id}")
+        return {
+            "statistic_id": statistic_id,
+            "source": row["source"],
+            "name": row["name"],
+            "statistics_unit_of_measurement": row["unit_of_measurement"],
+            "unit_class": row["unit_class"],
+            "mean_type": row["mean_type"],
+            "has_sum": bool(row["has_sum"]),
+        }
+
+    def statistics_during_period(
+        self, statistic_id: str, start: datetime, end: datetime, units: dict[str, str] | None = None
+    ) -> list[dict]:
+        """Always in the statistic's own unit."""
+        metadata_id = self.tables.statistic_metadata_id(statistic_id)
+        return [
+            {column: row[column] for column in ROW_COLUMNS}
+            | {"start": row["start_ts"] * 1000,
+               "last_reset": None if row["last_reset_ts"] is None else row["last_reset_ts"] * 1000}
+            for row in self.tables.rows(HOURLY_ROWS, metadata_id, start.timestamp(), end.timestamp())
+        ]
+
+    def refusal(self, statistic_id: str) -> None:
+        return None
+
+    def require_writable(self, metadata: dict):
+        """Only as the statistic is now: a backup's unit and kind aren't written."""
+        current = self.get_statistics_metadata(metadata["statistic_id"])
+        for name, now, backed_up in (
+            ("unit", current["statistics_unit_of_measurement"], metadata["unit_of_measurement"]),
+            ("mean_type", current["mean_type"], metadata["mean_type"]),
+            ("has_sum", current["has_sum"], metadata["has_sum"]),
+        ):
+            if now != backed_up:
+                raise UnsupportedStatisticError(
+                    f"{metadata['statistic_id']} has a {name} of {now} now, and the backup has {backed_up}: "
+                    "its values can't be put back as they are"
+                )
+
+    def replace_period(
+        self, metadata: dict, start: datetime, end: datetime, rows: list[dict], recent: Snapshot | None = None
+    ) -> float | None:
+        metadata_id = self._written(metadata)
+        for table in (HOURLY_ROWS, FIVE_MINUTE_ROWS):
+            old_rows = self.tables.rows(table, metadata_id, first_whole_hour(start).timestamp(), end.timestamp())
+            self.tables.delete_rows(table, [row["id"] for row in old_rows])
+        self.write_hours(metadata, rows)
+        return None if recent is None else self.tables.replace(recent, hours_from=end)
+
+    def write_hours(self, metadata: dict, rows: list[dict]):
+        metadata_id = self._written(metadata)
+        if not rows:
+            return
+        starts = [_timestamp(row["start"]) for row in rows]
+        existing = {
+            row["start_ts"]: row for row in self.tables.rows(HOURLY_ROWS, metadata_id, min(starts), max(starts) + 1)
+        }
+        new_rows = [
+            {column: row.get(column) for column in ROW_COLUMNS}
+            | {"metadata_id": metadata_id, "start_ts": start, "last_reset_ts": _timestamp(row.get("last_reset"))}
+            for start, row in zip(starts, rows)
+        ]
+        self.tables.update_rows(
+            HOURLY_ROWS, [existing[row["start_ts"]] | row for row in new_rows if row["start_ts"] in existing]
+        )
+        created = datetime.now().timestamp()
+        self.tables.insert_rows(
+            HOURLY_ROWS, [row | {"created_ts": created} for row in new_rows if row["start_ts"] not in existing]
+        )
+
+    def shift_sums(self, metadata: dict, start: datetime, adjustment: float):
+        metadata_id = self._written(metadata)
+        for table in (HOURLY_ROWS, FIVE_MINUTE_ROWS):
+            self.tables.add_to_sums(table, metadata_id, start.timestamp(), adjustment)
+
+    def stored_name(self, metadata: dict) -> str | None:
+        """Names aren't written."""
+        return metadata["name"]
+
+    def _written(self, metadata: dict) -> int:
+        self.require_writable(metadata)
+        metadata_id = self.tables.statistic_metadata_id(metadata["statistic_id"])
+        self.written_metadata_ids.add(metadata_id)
+        return metadata_id
+
+
+class RecorderSessions:
+    """Gives writers on the thread's own session, which the recorder's code uses too.
+
+    written_metadata_ids gathers the recorder's IDs of the statistics written and committed.
+    """
+
+    def __init__(self, get_session: Callable[[], Session]):
+        self._get_session = get_session
+        self.written_metadata_ids: set[int] = set()
+
+    @contextmanager
+    def read(self):
+        with self._session() as session:
+            if _is_sqlite(session):
+                session.connection().exec_driver_sql("begin")
+            yield SessionWriter(session)
+
+    @contextmanager
+    def write(self):
+        """Commits at the end of its with block, or changes nothing if that fails.
+
+        Only on the recorder's own thread, where it can't compile or record meanwhile.
+        """
+        with self._session() as session, _synced(session) if _is_sqlite(session) else nullcontext():
+            writer = SessionWriter(session)
+            yield writer
+            session.commit()
+        self.written_metadata_ids |= writer.written_metadata_ids
+
+    @contextmanager
+    def _session(self):
+        session = self._get_session()
+        try:
+            yield session
+        finally:
+            session.rollback()
+            session.close()
+
+
+def _is_sqlite(session: Session) -> bool:
+    return session.get_bind().dialect.name == "sqlite"
+
+
+@contextmanager
+def _synced(session: Session):
+    """The log says a run was committed, so the commit must survive a power cut."""
+    connection = session.connection()
+    synchronous = connection.exec_driver_sql("pragma synchronous").scalar()
+    try:
+        connection.exec_driver_sql("pragma synchronous = full")
+        connection.exec_driver_sql("begin immediate")
+        yield
+    finally:
+        session.rollback()
+        session.connection().exec_driver_sql(f"pragma synchronous = {synchronous}")
+
+
+def _timestamp(text: str | None) -> float | None:
+    return None if text is None else datetime.fromisoformat(text).timestamp()

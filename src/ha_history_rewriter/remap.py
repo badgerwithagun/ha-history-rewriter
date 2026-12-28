@@ -19,11 +19,11 @@ from typing import TYPE_CHECKING, TextIO
 
 from .backup import append_to_log, backup_id, export_statistic, read_statistic, write_backup
 from .reader import HistoryReader
-from .recorder import RecorderDatabase
-from .rewrite import BATCH_SIZE, RECORDER_MARGIN, RewriteError, _row_before, _shift_sums
+from .recorder import RecorderTables
+from .rewrite import RECORDER_MARGIN, RewriteError, _row_before, _shift_sums
 
 if TYPE_CHECKING:
-    from .client import HomeAssistantClient
+    from .writer import HistoryWriter
 
 FIVE_MINUTES = 300
 COMPILE_DELAY = 20
@@ -144,46 +144,6 @@ class RemapPlan:
     table_sha256: str
 
 
-def remap(
-    client: HomeAssistantClient,
-    table: str,
-    statistic_id: str,
-    period_start: datetime,
-    period_end: datetime | None = None,
-    *,
-    sums: list[str] | None = None,
-    recorder: Path | None = None,
-    write: bool = False,
-    backup: TextIO | None = None,
-    log_file: Path | None = None,
-    clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
-    batch_size: int = BATCH_SIZE,
-) -> RemapResult:
-    """Plans a remap and, with write, applies it.
-
-    With no period_end the period runs to now, which needs the recorder's database: run it just after a 5-minute
-    compile, then change the formula at once, so every compile after holds only new values.
-
-    A write needs backup, which each statistic's backup is written to before anything is changed, and log_file,
-    which undo reads.
-    """
-    if write and (backup is None or log_file is None):
-        raise RemapError("A write needs a backup and a log file")
-    now = clock()
-    if write and period_end is None and recorder is not None:
-        _require_write_window(now)
-    database = RecorderDatabase(recorder) if recorder is not None else None
-    plan = plan_remap(client, table, statistic_id, period_start, period_end, sums=sums, database=database, now=now)
-    if write:
-        return apply_remap(
-            plan, client, backup=backup, log_file=log_file, database=database, clock=clock, batch_size=batch_size
-        )
-    return RemapResult(
-        hourly_end=plan.hourly_end, cutoff=plan.cutoff,
-        writes=[statistic.outcome(None) for statistic in plan.statistics], recorder_seconds=None,
-    )
-
-
 def plan_remap(
     reader: HistoryReader,
     table: str,
@@ -192,7 +152,7 @@ def plan_remap(
     period_end: datetime | None = None,
     *,
     sums: list[str] | None = None,
-    database: RecorderDatabase | None = None,
+    tables: RecorderTables | None = None,
     now: datetime | None = None,
 ) -> RemapPlan:
     """Maps the statistic's mean, min and max through the table, and scales each change in the sums.
@@ -200,7 +160,7 @@ def plan_remap(
     A sum's change in an hour is scaled by the table's slope across the statistic's min and max that hour, so a sum
     counting the statistic's falls (or rises) counts them as the new values would. Later sums carry on from the new.
 
-    With no period_end the period runs to now, which needs the recorder's database. table is the CSV of the table.
+    With no period_end the period runs to now, which needs the recorder's tables. table is the CSV of the table.
     """
     table_text, table = table, Table.parse(table)
     sums = sums or []
@@ -208,7 +168,7 @@ def plan_remap(
     if period_start != period_start.replace(minute=0, second=0, microsecond=0):
         raise RemapError(f"The period's start must be on the hour, as statistics are hourly, not {period_start}")
     if period_end is None:
-        if database is None:
+        if tables is None:
             raise RemapError("A period to now restates 5-minute rows and states too: give --recorder-db, or an end")
         cutoff, hourly_end = now, now.replace(minute=0, second=0, microsecond=0)
     else:
@@ -267,9 +227,9 @@ def plan_remap(
         outside[sum_id] = 0
 
     recorder_updates: dict[str, tuple[list, list, dict]] = {}
-    if database is not None:
+    if tables is not None:
         recorder_updates = _recorder_updates(
-            database, table, statistic_id, sums, period_start, cutoff, hourly_end, hour_scale, adjustments,
+            tables, table, statistic_id, sums, period_start, cutoff, hourly_end, hour_scale, adjustments,
             old_hourly_sums, outside,
         )
     sum_changes = {sum_id: (rows[-1]["sum"] - old_hourly_sums[sum_id][max(old_hourly_sums[sum_id])] if rows else 0.0)
@@ -297,25 +257,23 @@ def plan_remap(
 
 def apply_remap(
     plan: RemapPlan,
-    client: HomeAssistantClient,
+    writer: HistoryWriter,
     *,
     backup: TextIO,
     log_file: Path,
-    database: RecorderDatabase | None = None,
     clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
-    batch_size: int = BATCH_SIZE,
 ) -> RemapResult:
-    """Writes the plan through Home Assistant's API, and the recorder's database, which a plan made with it needs."""
-    if database is None and any(statistic.five_minute_rows or statistic.states for statistic in plan.statistics):
+    """A plan made with the recorder's tables needs a writer that has them."""
+    if writer.tables is None and any(statistic.five_minute_rows or statistic.states for statistic in plan.statistics):
         raise RemapError("The plan holds 5-minute rows and states too: give the recorder's database")
     if plan.to_now:
-        _require_write_window(clock(), started_at=plan.planned_at)
+        require_write_window(clock(), started_at=plan.planned_at)
     measurement_id = plan.statistics[0].statistic_id
     writes, backups = [], {}
     for statistic in plan.statistics:
-        saved = export_statistic(client, statistic.statistic_id, plan.period_start, plan.hourly_end)
-        if database is not None:
-            saved["recorder"] = database.snapshot(statistic.statistic_id, plan.period_start, plan.cutoff).to_json()
+        saved = export_statistic(writer, statistic.statistic_id, plan.period_start, plan.hourly_end)
+        if writer.tables is not None:
+            saved["recorder"] = writer.tables.snapshot(statistic.statistic_id, plan.period_start, plan.cutoff).to_json()
         write_backup(saved, backup)
         backups[statistic.statistic_id] = saved
         entry = {
@@ -330,10 +288,10 @@ def apply_remap(
         writes.append(statistic.outcome(backup_id(saved)))
 
     recorder_seconds = None
-    if database is not None:
+    if writer.tables is not None:
         if plan.to_now:
-            _require_write_window(clock(), started_at=plan.planned_at)
-        recorder_seconds = database.update(
+            require_write_window(clock(), started_at=plan.planned_at)
+        recorder_seconds = writer.tables.update(
             [state for statistic in plan.statistics for state in statistic.states],
             [row for statistic in plan.statistics for row in statistic.five_minute_rows],
         )
@@ -342,19 +300,16 @@ def apply_remap(
             if statistic.sum_change:
                 saved = backups[statistic.statistic_id]
                 _shift_sums(
-                    client, log_file, backup_id(saved), statistic.statistic_id, plan.hourly_end,
-                    statistic.sum_change, saved["metadata"]["unit_of_measurement"],
+                    writer, log_file, backup_id(saved), saved["metadata"], plan.hourly_end, statistic.sum_change
                 )
     for statistic in plan.statistics:
-        metadata = backups[statistic.statistic_id]["metadata"]
-        for batch_start in range(0, len(statistic.rows), batch_size):
-            client.import_statistics(metadata, statistic.rows[batch_start:batch_start + batch_size])
+        writer.write_hours(backups[statistic.statistic_id]["metadata"], statistic.rows)
     return RemapResult(
         hourly_end=plan.hourly_end, cutoff=plan.cutoff, writes=writes, recorder_seconds=recorder_seconds
     )
 
 
-def _recorder_updates(database, table, statistic_id, sums, period_start, cutoff, hourly_end, hour_scale, adjustments,
+def _recorder_updates(tables, table, statistic_id, sums, period_start, cutoff, hourly_end, hour_scale, adjustments,
                       old_hourly_sums, outside) -> dict[str, tuple[list, list, dict]]:
     """Per statistic: state updates, 5-minute row updates, and what they replace plus the sum's final change.
 
@@ -365,7 +320,7 @@ def _recorder_updates(database, table, statistic_id, sums, period_start, cutoff,
     level_five_minutes = {}
     rows, states = [], []
     backup = {"states": [], "five_minute_rows": []}
-    for row in database.five_minute_rows(statistic_id, period_start, cutoff):
+    for row in tables.five_minute_rows(statistic_id, period_start, cutoff):
         start, mean, low, high = row["start_ts"], row["mean"], row["min"], row["max"]
         if mean is None or start + FIVE_MINUTES > cutoff.timestamp():
             continue
@@ -373,7 +328,7 @@ def _recorder_updates(database, table, statistic_id, sums, period_start, cutoff,
         outside[statistic_id] += sum(table.outside(v) for v in (mean, low, high) if v is not None)
         rows.append(row | {name: table(row[name]) for name in ("mean", "min", "max") if row[name] is not None})
         backup["five_minute_rows"].append(row)
-    for state in database.states(statistic_id, period_start, cutoff):
+    for state in tables.states(statistic_id, period_start, cutoff):
         try:
             value = float(state["state"])
         except (TypeError, ValueError):
@@ -386,7 +341,7 @@ def _recorder_updates(database, table, statistic_id, sums, period_start, cutoff,
         rows, backup = [], {"states": [], "five_minute_rows": []}
         hours = sorted(adjustments[sum_id])
         running, current_hour, previous = 0.0, None, None
-        for row in database.five_minute_rows(sum_id, period_start, cutoff):
+        for row in tables.five_minute_rows(sum_id, period_start, cutoff):
             start, total = row["start_ts"], row["sum"]
             if total is None or start + FIVE_MINUTES > cutoff.timestamp():
                 continue
@@ -411,7 +366,7 @@ def _recorder_updates(database, table, statistic_id, sums, period_start, cutoff,
     return updates
 
 
-def _require_write_window(now: datetime, started_at: datetime | None = None):
+def require_write_window(now: datetime, started_at: datetime | None = None):
     """Refuses unless now is after the last 5-minute compile and well before the next, and in the same window."""
     since_boundary = now.timestamp() % FIVE_MINUTES
     same_window = started_at is None or now.timestamp() // FIVE_MINUTES == started_at.timestamp() // FIVE_MINUTES

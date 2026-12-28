@@ -5,7 +5,10 @@ from datetime import datetime, timezone
 import pytest
 
 from ha_history_rewriter import HomeAssistantClient
-from ha_history_rewriter.remap import RemapError, Table, remap, seconds_until_write_window
+from ha_history_rewriter.command_line_runs import remap
+from ha_history_rewriter.recorder import restore_first_format
+from ha_history_rewriter.recorder_database import RecorderDatabase
+from ha_history_rewriter.remap import RemapError, Table, seconds_until_write_window
 from ha_history_rewriter.rewrite import UndoError
 from recorder_tables import make_recorder
 from recorder_tables import recorded as recorded_whole
@@ -185,8 +188,6 @@ def test_waits_for_a_write_window_with_time_left_in_it():
 
 def test_undo_reads_backups_in_the_first_remaps_format(tmp_path, recorder):
     """The first remaps backed up [state_id, state] and [id, mean, min, max, sum] only: the rest is left as is."""
-    from ha_history_rewriter.recorder import restore_snapshot
-
     database = sqlite3.connect(recorder)
     database.execute("update states set state = '1' where state_id = 1")
     database.execute("update statistics_short_term set mean = 1, sum = 2 where id in (1, 3)")
@@ -195,7 +196,7 @@ def test_undo_reads_backups_in_the_first_remaps_format(tmp_path, recorder):
         "statistic_id": "sensor.level", "cutoff": "2026-11-27T12:01:00+00:00",
         "states": [[1, "60"]], "five_minute_rows": [[1, 50.0, 50.0, 50.0, None], [3, None, None, None, 45.0]],
     }
-    assert restore_snapshot(recorder, saved) == 3
+    restore_first_format(RecorderDatabase(recorder), saved)
     states, rows = recorded(recorder)
     assert states[0] == ("60",)
     assert (rows[0], rows[2]) == ((50.0, None), (None, 45.0))

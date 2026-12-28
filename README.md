@@ -479,7 +479,7 @@ response_variable: rewrite
 
 - **Period:** as for the command line with `--recorder-db` (see [Rewrite](#rewrite)). Without `end`, it runs to now, and replaces recent states and 5-minute statistics too. It can run at any time in the hour.
 - **`utility_meters`:** a mapping of statistic ID to cycle, or to nothing for a meter that never resets. **`energy_costs`:** a mapping of statistic ID to a price per unit, or to a price sensor.
-- **Response:** `backup`, the name to give `undo`; `statistics`, with the hours overwritten, added and cleared in each; and what `backtest` gives. A dry run lists in `refusals` why a write would be refused. On a database other than SQLite, it can't count recorded states or 5-minute statistics.
+- **Response:** `backup`, the name to give `undo`; `statistics`, with the hours overwritten, added and cleared in each; and what `backtest` gives. A dry run lists in `refusals` why a write would be refused.
 - **All or nothing:** each write is one transaction on the recorder's own thread. If anything fails, or Home Assistant stops part way, no history changes. States recorded meanwhile wait for it: rewriting 15 months with 10 days of states took 2 seconds on a fast machine.
 - **Untested versions:** the recorder's tables can change in a new Home Assistant release. The integration refuses to write to a version of them it hasn't been tested with, and still runs backtests and dry runs.
 

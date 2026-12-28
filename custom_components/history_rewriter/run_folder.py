@@ -9,13 +9,15 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .backup import (
+from .ha_history_rewriter.backup import (
     PendingLog, UnreadableFileError, append_to_log, export_statistic, read_backups, read_log, restore, write_backup,
 )
-from .reader import UnknownStatisticError, first_hour
-from .recorder import RecorderError, Snapshot
-from .rewrite import COMPILED_AFTER, RewriteError, RewritePlan, StatisticWrite, apply_rewrite, preview_rewrite, undo
-from .transaction import RecorderTransaction
+from .ha_history_rewriter.reader import UnknownStatisticError, first_hour
+from .ha_history_rewriter.recorder import RecorderError, RecorderTables, is_first_format, saved_snapshot
+from .ha_history_rewriter.rewrite import (
+    COMPILED_AFTER, RewriteError, RewritePlan, StatisticWrite, apply_rewrite, preview_rewrite, undo,
+)
+from .session_writer import RecorderSessions, SessionWriter
 
 _LOGGER = logging.getLogger(__name__)
 LOG_NAME = "rewrites.jsonl"
@@ -24,26 +26,19 @@ BACKUP_FIELDS = {"statistic_id", "exported_at", "metadata", "period_start", "per
 
 
 class RunFolder:
-    """written_metadata_ids gathers the recorder's IDs of the statistics its runs have written."""
-
-    def __init__(self, path: Path, database: Path, ha_version: str):
+    def __init__(self, path: Path, sessions: RecorderSessions):
         self._path = path
-        self._database = database
-        self._ha_version = ha_version
-        self.written_metadata_ids: set[int] = set()
+        self._sessions = sessions
 
     def preview(self, plan: RewritePlan) -> list[StatisticWrite]:
-        recorder = self._recorder()
-        try:
-            return preview_rewrite(plan, recorder, recorder)
-        finally:
-            recorder.connection.close()
+        with self._sessions.read() as writer:
+            return preview_rewrite(plan, writer)
 
     def rewrite(self, plan: RewritePlan) -> tuple[str, list[StatisticWrite]]:
         """Returns the backup's name too."""
         with self._new_backup(plan.target.statistic_id) as (name, stream):
-            with self._run("rewrite", name) as (recorder, log):
-                writes = apply_rewrite(plan, recorder, backup=stream, log_file=log, recorder=recorder)
+            with self._run("rewrite", name) as (writer, log):
+                writes = apply_rewrite(plan, writer, backup=stream, log_file=log)
                 os.fsync(stream.fileno())
         return name, writes
 
@@ -52,28 +47,24 @@ class RunFolder:
         backups = self._backups(name)
         if not self._log.is_file():
             raise RewriteError(f"There is no log at {self._log}, which undo needs")
-        with self._run("undo", name) as (recorder, log):
+        with self._run("undo", name) as (writer, log):
             for backup in backups:
-                undo(recorder, backup, log, recorder)
+                undo(writer, backup, log)
         return backups
 
     def export(self, statistic_id: str, start: datetime | None = None, end: datetime | None = None) -> tuple[str, dict]:
         """Returns the backup and its name. By default, all of the statistic's history, to the last hour compiled."""
-        recorder = self._recorder()
-        try:
-            recorder.connection.execute("begin")
-            recorder.get_statistics_metadata(statistic_id)
+        with self._sessions.read() as writer:
+            writer.get_statistics_metadata(statistic_id)
             end = end or (datetime.now(timezone.utc) - COMPILED_AFTER).replace(minute=0, second=0, microsecond=0)
-            if (start := start or first_hour(recorder, statistic_id, end)) is None:
+            if (start := start or first_hour(writer, statistic_id, end)) is None:
                 raise UnknownStatisticError(f"{statistic_id} has no statistics before {end.isoformat()}: give a start")
             for name, at in (("start", start), ("end", end)):
                 if at != at.replace(minute=0, second=0, microsecond=0):
                     raise RewriteError(f"The period's {name} must be on the hour, as statistics are hourly, not {at}")
             if start >= end:
                 raise RewriteError(f"The period's start, {start.isoformat()}, must be before its end, {end.isoformat()}")
-            backup = export_statistic(recorder, statistic_id, start, end, recorder)
-        finally:
-            recorder.connection.close()
+            backup = export_statistic(writer, statistic_id, start, end, writer.tables)
         with self._new_backup(statistic_id) as (name, stream):
             write_backup(backup, stream)
         return name, backup
@@ -82,28 +73,25 @@ class RunFolder:
         """Returns the name of a new backup of what it replaced, and the backups it put back."""
         backups = self._backups(name)
         with self._new_backup(backups[0]["statistic_id"]) as (replaced, stream):
-            with self._run("restore", name) as (recorder, log):
+            with self._run("restore", name) as (writer, log):
                 for backup in backups:
                     start, end = (datetime.fromisoformat(backup[time]) for time in ("period_start", "period_end"))
-                    if not _holds_own_states(backup, recorder):
+                    if not _holds_own_states(backup, writer.tables):
                         # Moved from another sensor: the states and 5-minute rows are still that one's
                         backup.pop("recorder", None)
-                    replaces = export_statistic(recorder, backup["statistic_id"], start, end, recorder)
+                    replaces = export_statistic(writer, backup["statistic_id"], start, end, writer.tables)
                     if "recorder" in backup:
                         # A run to now's backup holds 5-minute rows and states past the period's last hour
-                        recent_end = max(end, datetime.fromisoformat(backup["recorder"]["end"]))
-                        replaces["recorder"] = recorder.snapshot(backup["statistic_id"], start, recent_end).to_json()
+                        recent_end = max(end, saved_snapshot(writer.tables, backup).end)
+                        replaces["recorder"] = writer.tables.snapshot(backup["statistic_id"], start, recent_end).to_json()
                     write_backup(replaces, stream)
-                    restore(recorder, backup, log, recorder if "recorder" in backup else None)
+                    restore(writer, backup, log, with_recent="recorder" in backup)
                 os.fsync(stream.fileno())
         return replaced, backups
 
     @property
     def _log(self) -> Path:
         return self._path / LOG_NAME
-
-    def _recorder(self) -> RecorderTransaction:
-        return RecorderTransaction(self._database, self._ha_version)
 
     @contextmanager
     def _run(self, kind: str, backup_name: str):
@@ -116,9 +104,9 @@ class RunFolder:
         log = PendingLog(self._log)
         about_to_commit = False
         try:
-            with self._recorder() as recorder:
-                self._finish_log(recorder)
-                yield recorder, log
+            with self._sessions.write() as writer:
+                self._finish_log(writer)
+                yield writer, log
                 with self._log.open("a") as file:
                     append_to_log(self._log, _entry("committing", run=kind, file=backup_name, entries=log.entries))
                     about_to_commit = True
@@ -127,13 +115,12 @@ class RunFolder:
             if about_to_commit:
                 append_to_log(self._log, _entry("rolled_back", run=kind, file=backup_name))
             raise
-        self.written_metadata_ids |= recorder.written_metadata_ids
         try:
             append_to_log(self._log, *log.entries)
         except OSError:
             _LOGGER.warning("Couldn't add this run to %s: the next run will", self._log, exc_info=True)
 
-    def _finish_log(self, recorder: RecorderTransaction):
+    def _finish_log(self, writer: SessionWriter):
         entries = read_log(self._log) if self._log.is_file() else []
         logged = []
         while entries and entries[-1]["action"] != "committing":
@@ -147,7 +134,7 @@ class RunFolder:
                 append_to_log(self._log, *last["entries"][len(logged):])
             return
         try:
-            held = [_holds(recorder, backup) for backup in self._backups(last["file"])]
+            held = [_holds(writer, backup) for backup in self._backups(last["file"])]
         except (RewriteError, RecorderError, UnknownStatisticError, UnreadableFileError):
             held = [None]
         holds_backups = False if False in held else None if None in held else True
@@ -195,15 +182,15 @@ def _entry(action: str, **fields) -> dict:
     return {"time": datetime.now(timezone.utc).isoformat(), "action": action} | fields
 
 
-def _holds(recorder: RecorderTransaction, backup: dict) -> bool | None:
+def _holds(writer: SessionWriter, backup: dict) -> bool | None:
     """Whether the history is as the backup has it. None if it can't be told, as some has been purged since."""
     start, end = (datetime.fromisoformat(backup[time]) for time in ("period_start", "period_end"))
-    if export_statistic(recorder, backup["statistic_id"], start, end)["rows"] != backup["rows"]:
+    if export_statistic(writer, backup["statistic_id"], start, end)["rows"] != backup["rows"]:
         return False
-    if not _holds_own_states(backup, recorder):
+    if not _holds_own_states(backup, writer.tables):
         return True
-    saved = Snapshot.from_json(backup["recorder"])
-    current = recorder.snapshot(saved.statistic_id, saved.start, saved.end)
+    saved = saved_snapshot(writer.tables, backup)
+    current = writer.tables.snapshot(saved.statistic_id, saved.start, saved.end)
     purged = False
     for name, columns in (
         ("states", ("last_updated_ts", "state")),
@@ -219,14 +206,16 @@ def _holds(recorder: RecorderTransaction, backup: dict) -> bool | None:
     return None if purged else True
 
 
-def _holds_own_states(backup: dict, recorder: RecorderTransaction) -> bool:
+def _holds_own_states(backup: dict, tables: RecorderTables) -> bool:
     saved = backup.get("recorder")
     if saved is None:
         return False
     statistic_id = backup["statistic_id"]
-    state = recorder.latest_state(statistic_id)
+    if is_first_format(saved):
+        return saved["statistic_id"] == statistic_id
+    state = tables.latest_state(statistic_id)
     return (
         saved["statistic_id"] == statistic_id
-        and all(row["metadata_id"] == recorder.statistic_metadata_id(statistic_id) for row in saved["five_minute_rows"])
+        and all(row["metadata_id"] == tables.statistic_metadata_id(statistic_id) for row in saved["five_minute_rows"])
         and all(state and saved_state["metadata_id"] == state["metadata_id"] for saved_state in saved["states"])
     )

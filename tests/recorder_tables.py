@@ -3,6 +3,10 @@
 import sqlite3
 
 SCHEMA = """
+    create table state_attributes (
+        attributes_id integer not null, hash bigint, shared_attrs text, primary key (attributes_id)
+    );
+    insert into state_attributes values (7, 1, '{}');
     create table states_meta (metadata_id integer not null, entity_id varchar(255), primary key (metadata_id));
     create table states (
         state_id integer not null, entity_id char(0), state varchar(255), attributes char(0), event_id smallint,
@@ -11,6 +15,7 @@ SCHEMA = """
         context_user_id char(0), context_parent_id char(0), origin_idx smallint, context_id_bin blob,
         context_user_id_bin blob, context_parent_id_bin blob, metadata_id integer, primary key (state_id),
         foreign key(old_state_id) references states (state_id),
+        foreign key(attributes_id) references state_attributes (attributes_id),
         foreign key(metadata_id) references states_meta (metadata_id)
     );
     create table statistics_meta (

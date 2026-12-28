@@ -26,6 +26,6 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src", "tests", "scripts"]
+pythonpath = ["src", "tests", "scripts", "custom_components"]
 # The fake Home Assistant imports voluptuous before Home Assistant replaces it with probatio
 filterwarnings = ["ignore:install_as_voluptuous is shadowing:RuntimeWarning"]

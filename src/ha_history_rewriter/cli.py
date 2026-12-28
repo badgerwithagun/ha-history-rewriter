@@ -14,6 +14,8 @@ from .backup import (
 from .client import AuthenticationError, HomeAssistantClient, HomeAssistantError, UnknownStatisticError
 from .reader import first_hour
 from .recorder import RecorderError
+from .recorder_database import RecorderDatabase
+from .spook_writer import SpookWriter
 
 
 def _utc_datetime(text: str) -> datetime:
@@ -237,10 +239,12 @@ def _run(arguments: argparse.Namespace, access_token: str) -> int:
             start = arguments.start or first_hour(client, arguments.sensor, end)
             if start is None:
                 raise UnknownStatisticError(f"{arguments.sensor} has no statistics before {end.isoformat()}: give --start")
-            print(json.dumps(export_statistic(client, arguments.sensor, start, end, arguments.recorder_db)))
+            recorder = RecorderDatabase(arguments.recorder_db) if arguments.recorder_db else None
+            print(json.dumps(export_statistic(client, arguments.sensor, start, end, recorder)))
         elif arguments.command == "restore":
+            writer = SpookWriter(client, arguments.recorder_db)
             for backup in read_backups(arguments.backups):
-                log_entry = restore(client, backup, arguments.log_file, arguments.recorder_db)
+                log_entry = restore(writer, backup, arguments.log_file)
                 print(f"Restored {backup['statistic_id']} from {backup['period_start']} to {backup['period_end']}",
                       file=sys.stderr)
                 if "name_changed" in log_entry:
@@ -326,7 +330,8 @@ def _print_report(result, report_format: str) -> None:
 
 def _rewrite(client: HomeAssistantClient, arguments: argparse.Namespace) -> int:
     from .backtest import BacktestError
-    from .rewrite import EnergyCost, RewriteError, UtilityMeter, rewrite
+    from .command_line_runs import rewrite
+    from .rewrite import EnergyCost, RewriteError, UtilityMeter
 
     try:
         derived = [
@@ -401,9 +406,10 @@ def _energy_cost(option: str, energy_cost_type):
 def _undo(client: HomeAssistantClient, arguments: argparse.Namespace) -> int:
     from .rewrite import RewriteError, undo
 
+    writer = SpookWriter(client, arguments.recorder_db)
     for backup in [backup for text in arguments.backups or [sys.stdin.read()] for backup in read_backups(text)]:
         try:
-            log_entry = undo(client, backup, arguments.log_file, arguments.recorder_db)
+            log_entry = undo(writer, backup, arguments.log_file)
         except (RewriteError, RecorderError) as error:
             print(error, file=sys.stderr)
             return 1
@@ -427,7 +433,8 @@ def _wait_for_write_window():
 
 
 def _remap(client: HomeAssistantClient, arguments: argparse.Namespace) -> int:
-    from .remap import RemapError, remap
+    from .command_line_runs import remap
+    from .remap import RemapError
     from .rewrite import RECORDER_MARGIN, RewriteError
 
     try:
