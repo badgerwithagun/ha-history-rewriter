@@ -55,7 +55,18 @@ const counted = (count, one) => `${count.toLocaleString()} ${one}${count === 1 ?
 const listed = (names) => names.join(", ");
 const isEmpty = (value) => (value ?? "") === "";
 
-const firstTime = (minutePastHour) => `00:${String(minutePastHour).padStart(2, "0")}:00`;
+/** As 2026-11-27 and 00:30:00, which is how Sweden writes them. */
+const dayAndTimeIn = (timeZone, at) =>
+  new Intl.DateTimeFormat("sv-SE", { timeZone, dateStyle: "short", timeStyle: "medium" }).format(at).split(" ");
+
+/** When a day's first statistics hour starts: on the hour in UTC, which is at half past in India. */
+export function firstTimeOf(date, timeZone) {
+  const hour = 3_600_000;
+  // The time zone furthest ahead of UTC is 14 hours ahead
+  let at = Date.parse(`${date}T00:00:00Z`) - 14 * hour;
+  while (dayAndTimeIn(timeZone, at)[0] < date) at += hour;
+  return dayAndTimeIn(timeZone, at)[1];
+}
 
 /** All of a statistic's history, or part of it. */
 class Period {
@@ -69,8 +80,8 @@ class Period {
     this.to = parts(end);
   }
 
-  inputs(minutePastHour) {
-    const time = ({ date, time: clock }) => (date ? `${date}T${clock ?? firstTime(minutePastHour)}` : undefined);
+  inputs(timeZone) {
+    const time = ({ date, time: clock }) => (date ? `${date}T${clock ?? firstTimeOf(date, timeZone)}` : undefined);
     const [start, end] = this.whole ? [] : [time(this.from), time(this.to)];
     return { ...(start && { start }), ...(end && { end }) };
   }
@@ -192,18 +203,25 @@ class Tab {
     ];
   }
 
-  /** When a statistics hour starts: on the hour in UTC, which is at half past in India. */
-  get minutePastHour() {
-    const hour = new Date().setUTCMinutes(0, 0, 0);
-    return Number(new Intl.DateTimeFormat("en", { minute: "numeric", timeZone: this.hass.config.time_zone }).format(hour));
-  }
-
   timeFields(label, moment) {
-    const { minutePastHour } = this;
+    const clockOf = () => {
+      const timeZone = this.hass.config.time_zone;
+      const firstTime = firstTimeOf(moment.date ?? dayAndTimeIn(timeZone, Date.now())[0], timeZone);
+      const minutePastHour = Number(firstTime.slice(3, 5));
+      return {
+        label: minutePastHour ? `At ${minutePastHour} minutes past` : "On the hour", value: moment.time ?? firstTime,
+      };
+    };
+    const { label: clockLabel, value } = clockOf();
+    const clock = this.selector(clockLabel, { time: { no_second: true } }, value,
+      (time) => { moment.time = time; this.changed(); });
     return element("div", { className: "pair" },
-      this.selector(label, { date: {} }, moment.date, (date) => { moment.date = date; this.changed(); }),
-      this.selector(minutePastHour ? `At ${minutePastHour} minutes past` : "On the hour", { time: { no_second: true } },
-        moment.time ?? firstTime(minutePastHour), (time) => { moment.time = time; this.changed(); }));
+      this.selector(label, { date: {} }, moment.date, (date) => {
+        moment.date = date;
+        Object.assign(clock, clockOf());
+        this.changed();
+      }),
+      clock);
   }
 
   progressOf({ kind, progress, inputs, backup }) {
@@ -407,7 +425,7 @@ class RecalculateTab extends PreviewedTab {
     return {
       entity_id: this.sensor,
       ...(this.edited !== undefined && { template: this.edited }),
-      ...this.period.inputs(this.minutePastHour),
+      ...this.period.inputs(this.hass.config.time_zone),
       ...(settings.length && {
         settings: Object.fromEntries(settings.map(({ entityId, value }) => [entityId, value])),
       }),
@@ -682,7 +700,7 @@ class RemapTab extends PreviewedTab {
       statistic_id: this.statisticId,
       table: points.sort((one, other) => one.old - other.old).map((point) => `${point.old},${point.new}`).join("\n"),
       ...(this.sums.length && { sums: this.sums }),
-      ...this.period.inputs(this.minutePastHour),
+      ...this.period.inputs(this.hass.config.time_zone),
     };
   }
 
@@ -823,7 +841,7 @@ class BackupsTab extends Tab {
       ...this.periodFields("All history, to the last whole hour", "at the last whole hour"),
       element("div", { className: "buttons" }, element("span"),
         this.startButton("Export", () => this.start("export", {
-          statistic_id: this.statisticId, ...this.period.inputs(this.minutePastHour),
+          statistic_id: this.statisticId, ...this.period.inputs(this.hass.config.time_zone),
         }), { id: "export" })),
     ];
   }

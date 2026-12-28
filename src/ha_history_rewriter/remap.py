@@ -18,9 +18,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
 from .backup import CIRCULAR_MEAN, PendingLog, append_to_log, backup_id, export_statistic, read_statistic, write_backup
+from .hours import on_the_hour
 from .reader import HistoryReader
 from .recorder import RecorderTables
-from .rewrite import RECORDER_MARGIN, RewriteError, _row_before, _shift_sums, on_the_hour
+from .rewrite import RECORDER_MARGIN, RewriteError, _row_before, _shift_sums
 
 if TYPE_CHECKING:
     from .writer import HistoryWriter
@@ -161,14 +162,14 @@ def plan_remap(
     table_text, table = table, Table.parse(table)
     sums = list(dict.fromkeys(sums or []))
     now = now or datetime.now(timezone.utc)
-    period_start = on_the_hour("start", period_start, RemapError)
+    period_start = on_the_hour("The period's start", period_start, RemapError)
     if period_end is None:
         if tables is None:
             raise RemapError("A period to now restates 5-minute rows and states too: give --recorder-db, or an end")
         cutoff = now
         hourly_end = (tables.compiled_until() or now).replace(minute=0, second=0, microsecond=0)
     else:
-        period_end = on_the_hour("end", period_end, RemapError)
+        period_end = on_the_hour("The period's end", period_end, RemapError, ", or left out to run to now")
         latest = (now - RECORDER_MARGIN).replace(minute=0, second=0, microsecond=0)
         if period_end > latest:
             raise RemapError(f"The period must end by {latest.isoformat()}, or be left out to run to now")

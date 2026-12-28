@@ -107,7 +107,7 @@ Times are ISO-8601, in UTC unless they carry an offset. A period's end is exclus
 
 ## Settings
 
-A settings file holds entities at states. It's YAML of `entity_id: state`, held for the whole period, or a list of such sections, each with an optional `from` and `until`. Those are ISO-8601 on the hour, and `until` is exclusive. Any other key must be an entity ID.
+A settings file holds entities at states. It's YAML of `entity_id: state`, held for the whole period, or a list of such sections, each with an optional `from` and `until`. Those are ISO-8601 on the hour in UTC, and `until` is exclusive. Any other key must be an entity ID.
 
 ```yaml
 - until: 2026-06-01T12:00
@@ -391,8 +391,8 @@ ha-history-rewriter rewrite --sensor ENTITY_ID [--template FILE] [--config-dir P
 Replaces a period of a template sensor's statistic with its replay. Without `--write`, a dry run. Writes the backtest's report to standard output, and what it writes or would write to standard error.
 
 - `--sensor`, `--template`, `--config-dir`, `--settings`, `--set`, `--format`, `--statistics-only`: as for `backtest`.
-- `--start TIME`: as for `backtest`, on the hour. Default: the sensor's first hour.
-- `--end TIME`: as for `backtest`, on the hour. An end less than 15 minutes ago is cut back to the hour before. Default: now, with the recorder's database (see [Rewrite](#rewrite)); without it, the start of this hour.
+- `--start TIME`: as for `backtest`, on the hour in UTC. Default: the sensor's first hour.
+- `--end TIME`: as for `backtest`, on the hour in UTC. An end less than 15 minutes ago is cut back to the hour before. Default: now, with the recorder's database (see [Rewrite](#rewrite)); without it, the start of this hour.
 - `--utility-meter STATISTIC_ID[:CYCLE]`: also rewrites a utility meter of the sensor. `CYCLE` is `hourly`, `daily`, `weekly`, `monthly`, `quarterly` or `yearly`; without it, the meter never resets. Repeatable.
 - `--energy-cost STATISTIC_ID:PRICE`: also rewrites the Energy dashboard's cost sum of the sensor, at a fixed price per unit of the sensor. Repeatable.
 - `--energy-cost STATISTIC_ID:PRICE_SENSOR`: as above, priced at each hour's mean of a price sensor.
@@ -412,8 +412,8 @@ Converts a measurement's stored rows through a table of old to new values, with 
 
 - `--table FILE`: CSV of `old,new`, old values increasing. `-` reads standard input. Required.
 - `--sensor ENTITY_ID`: the measurement whose mean, min and max are converted. Required.
-- `--start TIME`: ISO-8601 time on the hour the period starts. UTC if it has no offset. Default: the measurement's first hour.
-- `--end TIME`: ISO-8601 time on the hour the period ends, exclusive, at least 15 minutes ago. Default: now, with the recorder's database; without it, the start of the last hour that ended 15 minutes ago.
+- `--start TIME`: ISO-8601 time the period starts, on the hour in UTC. UTC if it has no offset. Default: the measurement's first hour.
+- `--end TIME`: ISO-8601 time the period ends, on the hour in UTC, exclusive, at least 15 minutes ago. Default: now, with the recorder's database; without it, the start of the last hour that ended 15 minutes ago.
 - `--sum STATISTIC_ID`: a total that counts the measurement's changes. Each hour's change is scaled by the table's slope. Repeatable.
 - `--config-dir PATH`: Home Assistant's config folder, where the recorder's database is found. Default: `$HA_CONFIG_DIR`, or `/config`.
 - `--recorder-db PATH`: the recorder's `home-assistant_v2.db`. Also converts the 5-minute rows and recorded states, and lets the run go to now. Default: `home-assistant_v2.db` in `--config-dir`, if there is one.
@@ -543,7 +543,7 @@ response_variable: remap
 
 - **`table`:** what the command line's CSV file holds, an old value and its new one on each line.
 - **`sums`:** the totals that count the measurement's changes, as `--sum` takes.
-- **Period:** optional `start` and `end`, on the hour. Without `end`, it runs to now, at any time in the hour. Change the sensor's formula straight afterwards, because values recorded in between are still the old formula's.
+- **Period:** optional `start` and `end`, on the hour in UTC. Without `end`, it runs to now, at any time in the hour. Change the sensor's formula straight afterwards, because values recorded in between are still the old formula's.
 - **Response:** `backup`, the name to give `undo`; `hourly_end` and `recent_end`, where the converted hourly statistics end, and where the 5-minute statistics and states do; and `statistics`, with the rows and states converted in each, and the values outside the table. A dry run lists in `refusals` why a write would be refused.
 - **All or nothing:** as for a rewrite, on the same versions of the recorder's tables.
 
@@ -557,6 +557,6 @@ data:
 
 - **Folder:** backups, and the log `undo` reads, `rewrites.jsonl`, are in `history_rewriter` in Home Assistant's config folder. To choose another, use **Configure** under Settings > Devices & services > History Rewriter. The files are the command line's, so either can undo the other's runs. For the integration to undo the command line's, choose the folder that holds them, with the log named `rewrites.jsonl`.
 - **`undo`** takes a `backup` name from a rewrite or remap, and puts back everything that run replaced.
-- **`export`** takes a `statistic_id`, and optional `start` and `end` on the hour. It saves the hourly statistics with the recorded states and 5-minute statistics, by default from the first hour to the last whole one. It responds with the `backup` name.
+- **`export`** takes a `statistic_id`, and optional `start` and `end` on the hour in UTC. It saves the hourly statistics with the recorded states and 5-minute statistics, by default from the first hour to the last whole one. It responds with the `backup` name.
 - **`restore`** takes a `backup` name, and replaces its period with what it holds. It first saves what is there now as another backup, named in `replaced`: restore that one to go back. It refuses if the statistic's unit has changed since the backup was made.
 - **Moving history to another sensor:** edit the backup as [above](#moving-history-to-another-sensor). Only its hourly statistics are restored, as its recorded states are the old sensor's. The new sensor must have statistics of its own already.

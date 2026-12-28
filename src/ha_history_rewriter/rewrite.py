@@ -22,6 +22,7 @@ from .backup import (
     replace_from_backup,
     write_backup,
 )
+from .hours import on_the_hour
 from .reader import EARLIEST, HistoryReader, HomeAssistantError, UnknownStatisticError
 from .recorder import (
     RecorderTables, Snapshot, is_first_format, new_five_minute_row, new_state, restore_first_format,
@@ -204,18 +205,6 @@ class RewritePlan:
         return self.statistics[0]
 
 
-def on_the_hour(name: str, at: datetime, error: type[RewriteError] = RewriteError) -> datetime:
-    """The period's start or end in UTC, where statistics' hours start on the hour: in India they start at half past."""
-    hour = at.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
-    if hour != at:
-        before, after = (time.astimezone(at.tzinfo).isoformat() for time in (hour, hour + timedelta(hours=1)))
-        raise error(
-            f"The period's {name} must be on the hour in UTC, as statistics are hourly: "
-            f"use {before} or {after}, not {at.isoformat()}"
-        )
-    return hour
-
-
 def plan_rewrite(
     reader: HistoryReader,
     template: str,
@@ -253,7 +242,8 @@ def plan_rewrite(
         compiled = started - COMPILED_AFTER
         period_end = compiled.replace(minute=0, second=0, microsecond=0)
         states_until = datetime.fromtimestamp(compiled.timestamp() // 300 * 300, timezone.utc)
-    period_start, period_end = on_the_hour("start", period_start), on_the_hour("end", period_end)
+    period_start = on_the_hour("The period's start", period_start, RewriteError)
+    period_end = on_the_hour("The period's end", period_end, RewriteError)
     if states_until is None:
         latest_end = started - RECORDER_MARGIN
         period_end = min(period_end, latest_end.replace(minute=0, second=0, microsecond=0))

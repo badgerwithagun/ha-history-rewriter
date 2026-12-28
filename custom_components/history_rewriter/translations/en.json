@@ -52,11 +52,11 @@
         },
         "start": {
           "name": "Start",
-          "description": "Where the period starts, on the hour. By default, the first hour the sensor has statistics for."
+          "description": "Where the period starts, on the hour in UTC. By default, the first hour the sensor has statistics for."
         },
         "end": {
           "name": "End",
-          "description": "Where the period ends, on the hour. By default, now, with recent states and 5-minute statistics replaced too."
+          "description": "Where the period ends, on the hour in UTC. By default, now, with recent states and 5-minute statistics replaced too."
         },
         "template": {
           "name": "Template",
@@ -102,11 +102,11 @@
         },
         "start": {
           "name": "Start",
-          "description": "Where the period starts, on the hour. By default, the first hour there are statistics for."
+          "description": "Where the period starts, on the hour in UTC. By default, the first hour there are statistics for."
         },
         "end": {
           "name": "End",
-          "description": "Where the period ends, on the hour and at least 15 minutes ago. By default, now: change the sensor's formula straight afterwards."
+          "description": "Where the period ends, on the hour in UTC and at least 15 minutes ago. By default, now: change the sensor's formula straight afterwards."
         },
         "write": {
           "name": "Write",
@@ -134,11 +134,11 @@
         },
         "start": {
           "name": "Start",
-          "description": "Where the period starts, on the hour. By default, the first hour there are statistics for."
+          "description": "Where the period starts, on the hour in UTC. By default, the first hour there are statistics for."
         },
         "end": {
           "name": "End",
-          "description": "Where the period ends, on the hour. By default, the start of this hour."
+          "description": "Where the period ends, on the hour in UTC. By default, the start of this hour."
         }
       }
     },

@@ -117,7 +117,7 @@ def test_undo_puts_back_the_hours_and_the_later_sums(level, tmp_path):
 
 @pytest.mark.parametrize("period_end, now, recorder, message", [
     (at(12), at(12, 10), None, "must end by"),
-    (at(11, 30), at(13), None, "on the hour"),
+    (at(11, 30), at(13), None, "on the hour.* or left out to run to now"),
     (None, at(12, 1), None, "--recorder-db"),
 ])
 def test_refuses_a_period_it_cant_restate(level, tmp_path, period_end, now, recorder, message):

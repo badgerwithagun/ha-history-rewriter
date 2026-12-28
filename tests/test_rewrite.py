@@ -200,6 +200,21 @@ def test_hours_that_start_at_half_past_in_the_time_zone_are_rewritten(home_assis
         )
 
 
+def test_a_period_can_start_in_the_hour_the_clock_goes_back(home_assistant, tmp_path):
+    home_assistant.add_statistic(measurement("sensor.distance", "m"), [
+        {"start": f"2026-10-25T{hour:02}:00:00+00:00", "mean": 0.5, "min": 0.5, "max": 0.5} for hour in range(3)
+    ])
+    home_assistant.add_statistic(measurement("sensor.distance_millimetres", "mm"), [
+        {"start": f"2026-10-25T{hour:02}:00:00+00:00", "mean": 1.0, "min": 1.0, "max": 1.0} for hour in range(3)
+    ])
+    london = ZoneInfo("Europe/London")
+    run_rewrite(
+        home_assistant, tmp_path, MILLIMETRES_TEMPLATE,
+        datetime(2026, 10, 25, 1, tzinfo=london, fold=1), datetime(2026, 10, 25, 2, tzinfo=london), write=True,
+    )
+    assert stored_means(home_assistant, "sensor.distance_millimetres") == {0: 1.0, 1: 500.0, 2: 1.0}
+
+
 def test_a_period_ending_less_than_15_minutes_ago_is_cut_short_at_the_hour_before(home_assistant, tmp_path):
     home_assistant.add_statistic(measurement("sensor.distance", "m"), hourly(0.512, 0.514, 0.520))
     home_assistant.add_statistic(measurement("sensor.distance_millimetres", "mm"), hourly(511.0, 513.0, 519.0))

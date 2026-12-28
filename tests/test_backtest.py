@@ -6,6 +6,7 @@ import tempfile
 import textwrap
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -18,6 +19,7 @@ from ha_history_rewriter.backtest import (
     SettingsError,
     SettingsSection,
     TemplateFileError,
+    _clock_fire_times,
     backtest,
     load_settings,
 )
@@ -631,6 +633,17 @@ def test_triggers_fire_in_hours_that_start_at_half_past_in_the_time_zone(tmp_pat
     assert [float(row["new_mean"]) for row in read_csv(result)] == fired_at
 
 
+def test_triggers_fire_in_order_where_the_clock_goes_back_half_an_hour():
+    # At 15:00 UTC, 02:00 in summer time becomes 01:30
+    fire_times = _clock_fire_times(
+        {"trigger": "time_pattern", "minutes": "/15"},
+        utc(2026, 4, 4, 14), utc(2026, 4, 4, 17), ZoneInfo("Australia/Lord_Howe"),
+    )
+    assert [at.astimezone(timezone.utc) for at in fire_times] == [
+        utc(2026, 4, 4, hour, minute) for hour in (14, 15, 16) for minute in (0, 15, 30, 45)
+    ]
+
+
 def test_time_triggers_fire_at_each_listed_time_and_render_at_that_minute(home_assistant, tmp_path):
     home_assistant.add_statistic(measurement("sensor.distance", "m"), hourly(0.5, 0.5, 0.5, 0.5))
 
@@ -977,7 +990,7 @@ def test_an_entity_set_for_only_part_of_the_period_is_refused(home_assistant, tm
         ("- form: 2026-06-01T12:00\n  input_number.step: 1\n", "form"),
         ("- from: 2026-06-01T12:00\n  until: 2026-06-01T12:00\n  input_number.step: 1\n", "before"),
         ("- from: 2026-11-23T14:18\n  input_number.step: 1\n", "on the hour"),
-        ("- from: 2026-11-23T10:00+05:30\n  input_number.step: 1\n", "on the hour"),
+        ("- from: 2026-11-23T10:00+05:30\n  input_number.step: 1\n", r"in UTC.* use .*T09:30:00\+05:30 or .*T10:30"),
     ],
 )
 def test_settings_files_that_cannot_be_read_are_refused(tmp_path, yaml_text, problem):
