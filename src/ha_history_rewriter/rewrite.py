@@ -23,7 +23,9 @@ from .backup import (
     write_backup,
 )
 from .reader import EARLIEST, HistoryReader, HomeAssistantError, UnknownStatisticError
-from .recorder import RecorderTables, Snapshot, new_five_minute_row, new_state, restore_first_format
+from .recorder import (
+    RecorderTables, Snapshot, is_first_format, new_five_minute_row, new_state, restore_first_format,
+)
 
 if TYPE_CHECKING:
     # Replay needs the homeassistant package and PyYAML; undo and remap, which share this module, don't
@@ -586,7 +588,7 @@ def undo(writer: HistoryWriter, backup: dict, log_file: Path | PendingLog) -> di
             writer, log_file, backup_key, backup["metadata"], datetime.fromisoformat(shifts_made[0]["start_time"]),
             -shifted,
         )
-    first_format = snapshot is not None and "start" not in snapshot
+    first_format = snapshot is not None and is_first_format(snapshot)
     recent = Snapshot.from_json(snapshot) if snapshot is not None and not first_format else None
     if rewrite_entry["action"] == "remap":
         # A remap keeps the backup's hours, so writing them puts them back without clearing the 5-minute rows

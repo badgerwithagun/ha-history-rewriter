@@ -256,9 +256,9 @@ def _synced(session: Session):
     """The log says a run was committed, so the commit must survive a power cut."""
     connection = session.connection()
     synchronous = connection.exec_driver_sql("pragma synchronous").scalar()
-    connection.exec_driver_sql("pragma synchronous = full")
-    connection.exec_driver_sql("begin immediate")
     try:
+        connection.exec_driver_sql("pragma synchronous = full")
+        connection.exec_driver_sql("begin immediate")
         yield
     finally:
         session.rollback()

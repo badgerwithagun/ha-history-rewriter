@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
 from .reader import HistoryReader
-from .recorder import RecorderError, RecorderTables, Snapshot
+from .recorder import RecorderError, RecorderTables, Snapshot, saved_snapshot
 
 if TYPE_CHECKING:
     from .writer import HistoryWriter
@@ -182,7 +182,7 @@ def restore(
     if with_recent and "recorder" not in backup:
         raise RecorderError(f"{backup_id(backup)} was exported without the recorder's database")
     require_replaceable(writer, backup["statistic_id"])
-    replace_from_backup(writer, backup, Snapshot.from_json(backup["recorder"]) if with_recent else None)
+    replace_from_backup(writer, backup, saved_snapshot(writer.tables, backup) if with_recent else None)
     log_entry = {
         "time": datetime.now(timezone.utc).isoformat(),
         "action": "restore",

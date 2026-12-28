@@ -162,6 +162,31 @@ def test_export_and_restore_take_the_recorders_rows_and_states_too(home_assistan
     assert recorded(millimetres) == before
 
 
+def test_restore_reads_the_first_remaps_format_before_home_assistant_clears_the_rows(
+    home_assistant, millimetres
+):
+    before = recorded(millimetres)
+    with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
+        backup = export_statistic(
+            client, "sensor.distance_millimetres", utc(2026, 11, 27, 9), utc(2026, 11, 27, 11),
+            RecorderDatabase(millimetres),
+        )
+        database = sqlite3.connect(millimetres)
+        database.execute("update states set state = '99' where state_id = 2")
+        database.execute("update statistics_short_term set mean = 9 where id = 1")
+        database.commit()
+        saved = backup["recorder"]
+        backup["recorder"] = {
+            "statistic_id": saved["statistic_id"], "cutoff": saved["end"],
+            "states": [[state["state_id"], state["state"]] for state in saved["states"]],
+            "five_minute_rows": [
+                [row[name] for name in ("id", "mean", "min", "max", "sum")] for row in saved["five_minute_rows"]
+            ],
+        }
+        restore(SpookWriter(client, millimetres), backup)
+    assert recorded(millimetres) == before
+
+
 def test_restore_refuses_a_backup_exported_without_the_recorder(home_assistant, tmp_path, millimetres):
     with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
         backup = export_statistic(client, "sensor.distance_millimetres", utc(2026, 11, 27, 9), utc(2026, 11, 27, 11))
