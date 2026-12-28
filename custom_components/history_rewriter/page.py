@@ -19,20 +19,31 @@ from homeassistant.helpers import config_validation as cv
 from .const import DOMAIN
 from .ha_history_rewriter.backtest_errors import BacktestError
 from .ha_history_rewriter.config_folder import find_template
+from .ha_history_rewriter.rewrite import CYCLES
 from .replay import MissingInputsError
-from .runs import async_rewrite, async_undo, loaded_entry, replay_request
+from .runs import (
+    async_export, async_newest_backups, async_remap, async_restore, async_rewrite, async_undo, loaded_entry,
+    replay_request,
+)
 
 _LOGGER = logging.getLogger(__name__)
 SCRIPT = Path(__file__).parent / "page.js"
 SCRIPT_URL = "/history_rewriter/page.js"
 URL_PATH = "history-rewriter"
-PREVIEW_SCHEMA = {
+PERIOD = {vol.Optional("start"): cv.datetime, vol.Optional("end"): cv.datetime}
+PREVIEW_SCHEMA = PERIOD | {
     vol.Required("entity_id"): cv.entity_domain("sensor"),
     vol.Optional("template"): str,
-    vol.Optional("start"): cv.datetime,
-    vol.Optional("end"): cv.datetime,
     vol.Optional("settings"): {cv.entity_id: vol.Any(str, int, float, bool)},
+    vol.Optional("utility_meters"): {cv.string: vol.Any(None, vol.In(CYCLES))},
+    vol.Optional("energy_costs"): {cv.string: vol.Any(vol.Coerce(float), cv.entity_domain("sensor"))},
 }
+PREVIEW_REMAP_SCHEMA = PERIOD | {
+    vol.Required("statistic_id"): cv.string,
+    vol.Required("table"): cv.string,
+    vol.Optional("sums"): [cv.string],
+}
+TABS = ("recalculate", "remap", "backups")
 
 
 class PageRuns:
@@ -51,10 +62,12 @@ class PageRuns:
         return lambda: self._listeners.discard(listener)
 
     @callback
-    def async_start(self, kind: str, fields: dict, work: Callable[[Callable[[int, int], None]], Awaitable[dict]]):
-        """work takes what to report progress to, and returns the run's result."""
+    def async_start(
+        self, tab: str, kind: str, fields: dict, work: Callable[[Callable[[int, int], None]], Awaitable[dict]]
+    ):
+        """work takes what to report progress to, and returns the run's result. tab is the one that shows it."""
         loaded_entry(self._hass).runtime_data.require_idle()
-        self.latest = {"id": uuid4().hex, "kind": kind, "status": "running", **fields}
+        self.latest = {"id": uuid4().hex, "tab": tab, "kind": kind, "status": "running", **fields}
         self._tell()
         # Started eagerly, so that work keeps other runs out before another command is handled
         self._hass.async_create_background_task(
@@ -151,13 +164,20 @@ def _register_commands(hass: HomeAssistant, page_runs: PageRuns):
 
     def start_rewrite(kind: str, inputs: dict, template: str):
         async def rewrite(on_progress: Callable[[int, int], None]) -> dict:
-            request = replay_request(hass, "rewrite", **inputs | {"template": template})
-            outcome, replay = await async_rewrite(
-                hass, request | {"utility_meters": {}, "energy_costs": {}}, kind == "write", on_progress
-            )
+            replayed = {name: value for name, value in inputs.items() if name not in ("utility_meters", "energy_costs")}
+            request = replay_request(hass, "rewrite", **replayed | {"template": template}) | {
+                name: inputs.get(name, {}) for name in ("utility_meters", "energy_costs")
+            }
+            outcome, replay = await async_rewrite(hass, request, kind == "write", on_progress)
             return outcome | {name: replay[name] for name in ("summary", "charts", "unit")}
 
-        page_runs.async_start(kind, {"inputs": inputs, "definition": template}, rewrite)
+        page_runs.async_start("recalculate", kind, {"inputs": inputs, "definition": template}, rewrite)
+
+    def start_remap(kind: str, inputs: dict):
+        page_runs.async_start(
+            "remap", kind, {"inputs": inputs},
+            lambda _: async_remap(hass, **{"sums": []} | inputs, write=kind == "write"),
+        )
 
     def latest_preview(run_id: str) -> dict:
         latest = page_runs.latest
@@ -167,12 +187,19 @@ def _register_commands(hass: HomeAssistant, page_runs: PageRuns):
 
     @command("preview", PREVIEW_SCHEMA)
     async def preview(message: dict):
-        inputs = {name: value for name, value in message.items() if name not in ("id", "type")}
+        inputs = _inputs(message)
         start_rewrite("preview", inputs, await async_definition(inputs))
+
+    @command("preview_remap", PREVIEW_REMAP_SCHEMA)
+    async def preview_remap(message: dict):
+        start_remap("preview", _inputs(message))
 
     @command("write", {vol.Required("preview"): str})
     async def write(message: dict):
-        """Writes from the inputs and definition of the latest preview."""
+        """Writes from the inputs of the latest preview, and the definition of a rewrite's."""
+        if (remap := latest_preview(message["preview"]))["tab"] == "remap":
+            start_remap("write", remap["inputs"])
+            return
         definition = await async_definition(latest_preview(message["preview"])["inputs"])
         # Asked for again, as another preview may have been made meanwhile
         preview = latest_preview(message["preview"])
@@ -180,6 +207,24 @@ def _register_commands(hass: HomeAssistant, page_runs: PageRuns):
             raise HomeAssistantError("The sensor's definition has changed since the preview: preview again")
         start_rewrite("write", preview["inputs"], definition)
 
-    @command("undo", {vol.Required("backup"): cv.string})
+    @command("undo", {vol.Required("backup"): cv.string, vol.Optional("tab", default="backups"): vol.In(TABS)})
     async def undo(message: dict):
-        page_runs.async_start("undo", {"backup": message["backup"]}, lambda _: async_undo(hass, message["backup"]))
+        name = message["backup"]
+        page_runs.async_start(message["tab"], "undo", {"backup": name}, lambda _: async_undo(hass, name))
+
+    @command("restore", {vol.Required("backup"): cv.string})
+    async def restore(message: dict):
+        name = message["backup"]
+        page_runs.async_start("backups", "restore", {"backup": name}, lambda _: async_restore(hass, name))
+
+    @command("export", PERIOD | {vol.Required("statistic_id"): cv.string})
+    async def export(message: dict):
+        page_runs.async_start("backups", "export", {}, lambda _: async_export(hass, **_inputs(message)))
+
+    @command("backups", {vol.Required("count"): vol.All(int, vol.Range(min=1))})
+    async def backups(message: dict) -> dict:
+        return await async_newest_backups(hass, message["count"])
+
+
+def _inputs(message: dict) -> dict:
+    return {name: value for name, value in message.items() if name not in ("id", "type")}

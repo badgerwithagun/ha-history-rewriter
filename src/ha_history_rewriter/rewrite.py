@@ -611,6 +611,19 @@ def _backup_key(entry: dict) -> str:
     return entry.get("backup") or entry["backup_file"]
 
 
+def _names(entry: dict, backup: dict) -> bool:
+    return _backup_key(entry) == backup_id(backup) or Path(_backup_key(entry)).name == legacy_backup_name(backup)
+
+
+def run_of(entries: list[dict], backup: dict) -> tuple[str | None, bool]:
+    """Whether a rewrite or a remap made backup, by the log's entries, and whether it has been undone since."""
+    action, undone = None, False
+    for entry in entries:
+        if entry["action"] in ("rewrite", "remap", "undo") and _names(entry, backup):
+            action, undone = (action, True) if entry["action"] == "undo" else (entry["action"], False)
+    return action, undone
+
+
 def _rewrite_entry(log_file: Path | PendingLog, backup: dict) -> tuple[dict, list[dict]]:
     """The rewrite that made backup, and the sum shifts made for it, by it and by any undo of it.
 
@@ -620,9 +633,7 @@ def _rewrite_entry(log_file: Path | PendingLog, backup: dict) -> tuple[dict, lis
     entries = read_log(log_file)
     log_name = log_file.path if isinstance(log_file, PendingLog) else log_file
     for index, entry in enumerate(entries):
-        if entry["action"] in ("rewrite", "remap") and (
-            _backup_key(entry) == backup_id(backup) or Path(_backup_key(entry)).name == legacy_backup_name(backup)
-        ):
+        if entry["action"] in ("rewrite", "remap") and _names(entry, backup):
             break
     else:
         raise UndoError(f"{log_name} has no rewrite or remap backed up as {backup_id(backup)}")

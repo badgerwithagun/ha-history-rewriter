@@ -6,6 +6,7 @@ The files are the command line's: either can undo the other's runs.
 import logging
 import os
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -17,7 +18,7 @@ from .ha_history_rewriter.reader import UnknownStatisticError, first_hour
 from .ha_history_rewriter.recorder import RecorderError, RecorderTables, is_first_format, saved_snapshot
 from .ha_history_rewriter.remap import RemapPlan, RemapResult, apply_remap, plan_remap, preview_remap
 from .ha_history_rewriter.rewrite import (
-    COMPILED_AFTER, RewriteError, RewritePlan, StatisticWrite, apply_rewrite, preview_rewrite, undo,
+    COMPILED_AFTER, RewriteError, RewritePlan, StatisticWrite, apply_rewrite, preview_rewrite, run_of, undo,
 )
 from .session_writer import RecorderSessions, SessionWriter
 
@@ -25,6 +26,19 @@ _LOGGER = logging.getLogger(__name__)
 LOG_NAME = "rewrites.jsonl"
 NAMES_SHOWN = 5
 BACKUP_FIELDS = {"statistic_id", "exported_at", "metadata", "period_start", "period_end", "rows"}
+
+
+@dataclass(frozen=True)
+class BackupFile:
+    name: str
+    made_at: str | None = None
+    statistics: list[dict] = field(default_factory=list)
+    """The backup_counts of each, as a file can hold too much history to keep many of."""
+    made_by: str | None = None
+    """rewrite or remap. None for an export, or what a restore replaced."""
+    undone: bool = False
+    error: str | None = None
+    """Why it can't be read."""
 
 
 class RunFolder:
@@ -108,6 +122,27 @@ class RunFolder:
                 os.fsync(stream.fileno())
         return replaced, backups
 
+    def newest(self, count: int) -> tuple[list[BackupFile], int]:
+        """The newest backup files, and how many there are in all."""
+        entries = read_log(self._log) if self._log.is_file() else []
+        names = self._names()
+        files = []
+        for name in names[:count]:
+            try:
+                backups = self._backups(name)
+            except (RewriteError, UnreadableFileError) as error:
+                files.append(BackupFile(name, error=str(error)))
+            else:
+                made_by, undone = run_of(entries, backups[0])
+                counts = [backup_counts(backup) for backup in backups]
+                files.append(BackupFile(name, backups[0]["exported_at"], counts, made_by, undone))
+        return files, len(names)
+
+    def _names(self) -> list[str]:
+        """The files that may be backups, newest first."""
+        files = sorted(self._path.glob("*.json*"), key=lambda file: file.stat().st_mtime, reverse=True)
+        return [file.name for file in files if file.name != LOG_NAME]
+
     @property
     def _log(self) -> Path:
         return self._path / LOG_NAME
@@ -183,8 +218,7 @@ class RunFolder:
     def _backups(self, name: str) -> list[dict]:
         path = self._path / name
         if Path(name).name != name or name == LOG_NAME or not path.is_file():
-            files = sorted(self._path.glob("*.json*"), key=lambda file: file.stat().st_mtime, reverse=True)
-            names = [file.name for file in files if file.name != LOG_NAME][:NAMES_SHOWN]
+            names = self._names()[:NAMES_SHOWN]
             raise RewriteError(
                 f"There is no backup {name} in {self._path}"
                 + (f". The newest are {', '.join(names)}" if names else ", which has none")
@@ -199,6 +233,16 @@ class RunFolder:
             if not isinstance(backup, dict) or not BACKUP_FIELDS <= backup.keys():
                 raise UnreadableFileError(f"{path} isn't a backup: each needs {', '.join(sorted(BACKUP_FIELDS))}")
         return backups
+
+
+def backup_counts(backup: dict) -> dict:
+    recorder = backup.get("recorder", {})
+    return {
+        **{name: backup[name] for name in ("statistic_id", "period_start", "period_end")},
+        "hours": len(backup["rows"]),
+        "five_minute_rows": len(recorder.get("five_minute_rows", [])),
+        "states": len(recorder.get("states", [])),
+    }
 
 
 def _plan_remap(
