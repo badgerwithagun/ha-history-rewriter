@@ -84,13 +84,43 @@
         }
       }
     },
+    "remap": {
+      "name": "Remap",
+      "description": "Converts a measurement's history through a table of old values and new ones, after backing it up. Changes nothing unless Write is on.",
+      "fields": {
+        "statistic_id": {
+          "name": "Statistic",
+          "description": "The measurement to convert: its hourly and 5-minute statistics, and its recorded states."
+        },
+        "table": {
+          "name": "Table",
+          "description": "An old value and its new one on each line, separated by a comma, with the old values increasing. Values between two lines are joined by a straight line, and values outside the table take its end values."
+        },
+        "sums": {
+          "name": "Sums",
+          "description": "Totals that count the measurement's changes, such as the amount used. Each hour's change is scaled as the table scales the measurement."
+        },
+        "start": {
+          "name": "Start",
+          "description": "Where the period starts, on the hour. By default, the first hour there are statistics for."
+        },
+        "end": {
+          "name": "End",
+          "description": "Where the period ends, on the hour and at least 15 minutes ago. By default, now: change the sensor's formula straight afterwards."
+        },
+        "write": {
+          "name": "Write",
+          "description": "Back up, then write. Without it, only the counts are given."
+        }
+      }
+    },
     "undo": {
       "name": "Undo",
-      "description": "Puts back what a rewrite replaced.",
+      "description": "Puts back what a rewrite or remap replaced.",
       "fields": {
         "backup": {
           "name": "Backup",
-          "description": "The backup's name, as the rewrite gave it."
+          "description": "The backup's name, as the rewrite or remap gave it."
         }
       }
     },
@@ -118,7 +148,7 @@
       "fields": {
         "backup": {
           "name": "Backup",
-          "description": "The backup's name, as an export or a rewrite gave it."
+          "description": "The backup's name, as an export, a rewrite or a remap gave it."
         }
       }
     }

@@ -183,6 +183,27 @@ def test_a_restore_puts_back_an_export(home_assistant):
     assert history(home_assistant) == before
 
 
+def test_a_remap_converts_every_kind_of_history_and_undo_puts_it_all_back(home_assistant):
+    before = history(home_assistant)
+    request = {"statistic_id": LEVEL, "table": "old,new\n0,0\n100,200\n", "sums": [ENERGY]}
+    dry_run = run(home_assistant, "remap", **request)
+    assert (dry_run["written"], dry_run["refusals"]) == (False, [])
+    assert history(home_assistant) == before
+
+    result = run(home_assistant, "remap", **request, write=True)
+
+    level, energy = result["statistics"]
+    assert (level["hours"], energy["hours"]) == (48, 48)
+    assert level["five_minute_rows"] > 0 and level["states"] > 0
+    assert hourly(home_assistant, LEVEL, "mean") == [2.0] * 48
+    # Nothing is before the first row, so its own rise isn't known
+    assert hourly(home_assistant, ENERGY, "sum") == [1.0 + 2 * i for i in range(48)]
+    assert float(states(home_assistant, LEVEL)[0][2]) == 0.0 and float(states(home_assistant, LEVEL)[1][2]) == 2.0
+
+    run(home_assistant, "undo", backup=result["backup"])
+    assert history(home_assistant) == before
+
+
 def test_an_untested_recorder_database_is_only_read(home_assistant):
     from homeassistant.components.recorder import get_instance
 
@@ -238,7 +259,7 @@ def test_backups_go_in_the_folder_chosen(home_assistant, tmp_path):
 
 @pytest.mark.parametrize("action, data", [
     ("rewrite", {"entity_id": LEVEL}), ("undo", {"backup": "any"}), ("export", {"statistic_id": LEVEL}),
-    ("restore", {"backup": "any"}),
+    ("restore", {"backup": "any"}), ("remap", {"statistic_id": LEVEL, "table": "0,0\n1,2"}),
 ])
 def test_only_an_administrator_can_run_them(home_assistant, action, data):
     assert "nauthorized" in home_assistant.run_action(data, home_assistant.user_token, action)["error"]["message"]
@@ -247,4 +268,5 @@ def test_only_an_administrator_can_run_them(home_assistant, action, data):
 def test_what_a_run_refuses_is_the_actions_error(home_assistant):
     assert "no backup missing.jsonl" in error(home_assistant, "undo", backup="missing.jsonl")
     assert "sensor.unheard_of" in error(home_assistant, "export", statistic_id="sensor.unheard_of")
+    assert "at least two points" in error(home_assistant, "remap", statistic_id=LEVEL, table="0,0")
     assert "follow a sum" in error(home_assistant, "rewrite", entity_id=LEVEL, utility_meters={DAILY: None})

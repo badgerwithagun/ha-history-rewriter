@@ -4,17 +4,23 @@ import dataclasses
 import json
 import shutil
 import sqlite3
+import time
 from datetime import timedelta
 
 import pytest
+from sqlalchemy import create_engine, event
+from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import NullPool, StaticPool
 
-from ha_history_rewriter.backup import UnreadableFileError, UnsupportedStatisticError
-from ha_history_rewriter.rewrite import ReplayedStates, RewriteError, RewritePlan, StatisticPlan
-from ha_history_rewriter.run_folder import RunFolder
+from history_rewriter.ha_history_rewriter.backup import UnreadableFileError, UnsupportedStatisticError
+from history_rewriter.ha_history_rewriter.rewrite import ReplayedStates, RewriteError, RewritePlan, StatisticPlan
+from history_rewriter.run_folder import RunFolder
+from history_rewriter.session_writer import RecorderSessions
 from recorder_tables import make_recorder, recorded
 from test_backtest import utc
 
-NINE, ELEVEN = utc(2026, 11, 27, 9), utc(2026, 11, 27, 11)
+NINE, TEN, ELEVEN = (utc(2026, 11, 27, hour) for hour in (9, 10, 11))
 FIVE_PAST_ELEVEN, HALF_PAST_ELEVEN = ELEVEN + timedelta(minutes=5), ELEVEN + timedelta(minutes=30)
 HOURS = [NINE + timedelta(hours=age) for age in range(3)]
 ENERGY = "sensor.energy"
@@ -41,7 +47,17 @@ def database(tmp_path):
 
 @pytest.fixture
 def runs(database, tmp_path):
-    return RunFolder(tmp_path / "runs", database, "2026.12.1")
+    return run_folder(database, tmp_path)
+
+
+def run_folder(database, tmp_path):
+    engine = create_engine(f"sqlite:///{database}", poolclass=NullPool)
+
+    @event.listens_for(engine, "connect")
+    def enforce_foreign_keys_like_home_assistant(connection, _):
+        connection.execute("pragma foreign_keys = on")
+
+    return RunFolder(tmp_path / "runs", RecorderSessions(sessionmaker(engine)))
 
 
 def plan_to_ten_past_eleven():
@@ -94,7 +110,7 @@ def test_a_run_that_fails_leaves_no_trace(runs, database, tmp_path):
     connection = sqlite3.connect(database)
     connection.execute("create trigger full before insert on states begin select raise(abort, 'disk full'); end")
     before = contents(database)
-    with pytest.raises(sqlite3.IntegrityError, match="disk full"):
+    with pytest.raises(IntegrityError, match="disk full"):
         runs.rewrite(plan_to_ten_past_eleven())
     assert contents(database) == before
     assert list((tmp_path / "runs").iterdir()) == []
@@ -145,6 +161,19 @@ def test_a_run_that_changed_only_states_and_5_minute_rows_before_a_crash_can_be_
 
     states, five_minute_rows, hours = contents(database)
     assert (states, five_minute_rows, hours) == (*before[:2], pytest.approx(before[2]))
+
+
+def test_a_rewrite_of_rows_compiled_as_it_was_made_can_be_undone_after_a_crash(runs, database, tmp_path):
+    plan = plan_that_keeps_the_hourly_sums()
+    same_states = dataclasses.replace(plan.replayed_states, timeline=[(NINE, 1.0), (ELEVEN, 2.1)])
+    name, _ = runs.rewrite(dataclasses.replace(plan, replayed_states=same_states))
+    die_around_the_commit(tmp_path)
+    with sqlite3.connect(database) as connection:
+        connection.execute("update statistics_short_term set created_ts = ?", (time.time() + 5,))
+
+    runs.undo(name)
+
+    assert logged_actions(tmp_path)[:2] == ["committing", "rewrite"]
 
 
 @pytest.mark.parametrize("purge, outcome", [
@@ -250,6 +279,20 @@ def test_a_restore_is_undone_by_restoring_what_it_replaced(runs, database):
     assert contents(database) == rewritten
 
 
+def test_states_are_restored_without_links_to_what_has_been_purged_since(runs, database):
+    exported, _ = runs.export(ENERGY, TEN, HOURS[2] + timedelta(hours=1))
+    connection = sqlite3.connect(database)
+    connection.execute("update states set old_state_id = null, attributes_id = null")
+    connection.execute("delete from states where state_id = 1")
+    connection.execute("delete from state_attributes")
+    connection.commit()
+
+    runs.restore(exported)
+
+    [state] = recorded(database)[0]
+    assert (state["state"], state["old_state_id"], state["attributes_id"]) == ("2.1", None, None)
+
+
 def test_what_a_restored_run_to_now_replaced_can_be_restored(runs, database):
     name, _ = runs.rewrite(plan_to_ten_past_eleven())
     rewritten = contents(database)
@@ -274,6 +317,72 @@ def test_a_statistic_renamed_after_a_crash_doesnt_block_other_runs(runs, databas
     assert logged_actions(tmp_path)[:2] == ["committing", "outcome_unknown"]
 
 
+def test_states_recorded_while_the_clock_stepped_back_are_restored_with_their_links(runs, database):
+    connection = sqlite3.connect(database)
+    connection.execute("update states set last_updated_ts = ? where state_id = 1", (HOURS[2].timestamp() + 60,))
+    connection.commit()
+    before = recorded(database)
+    exported, _ = runs.export(ENERGY, NINE, HOURS[2] + timedelta(hours=1))
+
+    runs.restore(exported)
+
+    assert recorded(database) == before
+
+
+def in_the_first_remaps_format(tmp_path, name):
+    path = tmp_path / "runs" / name
+    backup = json.loads(path.read_text())
+    saved = backup["recorder"]
+    backup["recorder"] = {
+        "statistic_id": saved["statistic_id"], "cutoff": saved["end"],
+        "states": [[state["state_id"], state["state"]] for state in saved["states"]],
+        "five_minute_rows": [[row[name] for name in ("id", "mean", "min", "max", "sum")] for row in saved["five_minute_rows"]],
+    }
+    path.write_text(json.dumps(backup))
+
+
+@pytest.fixture
+def first_format_backup(runs, database, tmp_path):
+    """Of history that has been changed since."""
+    name, _ = runs.export(ENERGY, NINE, HOURS[2] + timedelta(hours=1))
+    in_the_first_remaps_format(tmp_path, name)
+    with sqlite3.connect(database) as connection:
+        connection.execute("update states set state = '9'")
+        connection.execute("update statistics_short_term set sum = 9")
+    return name
+
+
+def test_a_backup_in_the_first_remaps_format_is_restored(first_format_backup, runs, database):
+    runs.restore(first_format_backup)
+
+    states, five_minute_rows, _ = contents(database)
+    assert [(state["state_id"], state["old_state_id"], state["state"]) for state in states] == [(1, None, "1.0"), (2, 1, "2.1")]
+    assert [total for *_, total in five_minute_rows] == [round(1.9 + i / 10, 9) for i in range(12)]
+
+
+def test_a_crash_while_restoring_the_first_remaps_format_doesnt_block_other_runs(first_format_backup, runs, tmp_path):
+    runs.restore(first_format_backup)
+    die_around_the_commit(tmp_path)
+
+    runs.restore(runs.export(ENERGY, NINE, TEN)[0])
+
+    assert logged_actions(tmp_path)[:2] == ["committing", "restore"]
+
+
+def test_a_write_kept_out_by_another_leaves_the_connection_as_it_was(database):
+    engine = create_engine(f"sqlite:///{database}", poolclass=StaticPool, connect_args={"timeout": 0})
+    with engine.connect() as connection:
+        connection.exec_driver_sql("pragma synchronous = normal")
+    other = sqlite3.connect(database)
+    other.execute("begin immediate")
+
+    with pytest.raises(OperationalError, match="locked"), RecorderSessions(sessionmaker(engine)).write():
+        pass
+
+    with engine.connect() as connection:
+        assert connection.exec_driver_sql("pragma synchronous").scalar() == 1
+
+
 def test_history_moved_from_another_sensor_is_restored_without_that_sensors_states(runs, database, tmp_path):
     exported, _ = runs.export(ENERGY, NINE, ELEVEN)
     moved = tmp_path / "runs" / "moved.jsonl"
@@ -296,3 +405,128 @@ def test_only_a_backup_in_the_folder_can_be_put_back(runs, name):
 def test_a_period_must_be_on_the_hour_as_restoring_part_of_one_would_lose_its_row(runs):
     with pytest.raises(RewriteError, match="on the hour"):
         runs.export(ENERGY, NINE, HALF_PAST_ELEVEN)
+
+
+LEVEL, USED = "sensor.level", "sensor.used"
+DOUBLE = "old,new\n0,0\n100,200\n"
+
+
+@pytest.fixture
+def database_of_a_level(tmp_path):
+    """A level of 10, and a sum that rises by 1 every 5 minutes, compiled until 11:30."""
+    starts = [NINE + timedelta(minutes=5 * i) for i in range(30)]
+    path = make_recorder(
+        tmp_path / "home-assistant_v2.db", [(LEVEL, NINE.timestamp(), "10"), (LEVEL, ELEVEN.timestamp(), "unavailable")],
+        [(LEVEL, start.timestamp(), 10.0, 10.0, 10.0, None, None) for start in starts]
+        + [(USED, start.timestamp(), None, None, None, i, i) for i, start in enumerate(starts, 1)],
+    )
+    with sqlite3.connect(path) as connection:
+        connection.execute("update statistics_meta set source = 'recorder', unit_of_measurement = 'kWh'")
+        connection.execute("update statistics_meta set mean_type = statistic_id = ?, has_sum = statistic_id = ?", (LEVEL, USED))
+    compile_hour(path, NINE)
+    compile_hour(path, TEN)
+    set_last_compile(path, starts[-1])
+    return path
+
+
+def compile_hour(database, start):
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            """insert into statistics (metadata_id, start_ts, mean, min, max, state, sum)
+               select metadata_id, ?1, avg(mean), min(min), max(max), max(state), max(sum) from statistics_short_term
+               where start_ts >= ?1 and start_ts < ?1 + 3600 group by metadata_id""", (start.timestamp(),),
+        )
+
+
+def set_last_compile(database, start):
+    with sqlite3.connect(database) as connection:
+        connection.execute("insert into statistics_runs (start) values (?)", (f"{start:%Y-%m-%d %H:%M:%S.%f}",))
+
+
+def add_five_minute_sums(database, start, *sums):
+    with sqlite3.connect(database) as connection:
+        [metadata_id] = connection.execute("select id from statistics_meta where statistic_id = ?", (USED,)).fetchone()
+        connection.executemany(
+            "insert into statistics_short_term (metadata_id, start_ts, state, sum, created_ts) values (?, ?, ?, ?, ?)",
+            [(metadata_id, (start + timedelta(minutes=5 * i)).timestamp(), total, total, time.time())
+             for i, total in enumerate(sums)],
+        )
+
+
+def stored(database, statistic_id, column, table="statistics"):
+    return [value for [value] in sqlite3.connect(database).execute(
+        f"""select {column} from {table} where metadata_id = (select id from statistics_meta where statistic_id = ?)
+            order by start_ts""", (statistic_id,),
+    )]
+
+
+@pytest.fixture
+def level_runs(database_of_a_level, tmp_path):
+    return run_folder(database_of_a_level, tmp_path)
+
+
+def test_a_remap_to_now_converts_hours_as_far_as_the_recorder_has_compiled(level_runs, database_of_a_level):
+    _, result = level_runs.remap(DOUBLE, LEVEL, None, None, [USED])
+
+    assert result.hourly_end == ELEVEN
+    assert stored(database_of_a_level, LEVEL, "mean") == [20.0, 20.0]
+    assert stored(database_of_a_level, LEVEL, "mean", "statistics_short_term") == [20.0] * 30
+    # The first hour's first rise isn't known, as there is no row before it
+    assert stored(database_of_a_level, USED, "sum") == [12.0, 36.0]
+    assert stored(database_of_a_level, USED, "sum", "statistics_short_term")[-7:] == [36.0, 38.0, 40.0, 42.0, 44.0, 46.0, 48.0]
+    assert [state["state"] for state in recorded(database_of_a_level)[0]] == ["20.0", "unavailable"]
+
+
+def test_undoing_a_remap_of_a_past_period_shifts_later_sums_back_once(level_runs, database_of_a_level):
+    before = recorded(database_of_a_level)
+    name, _ = level_runs.remap(DOUBLE, LEVEL, NINE, ELEVEN, [USED])
+    assert stored(database_of_a_level, USED, "sum", "statistics_short_term")[-7:] == [36.0, 37.0, 38.0, 39.0, 40.0, 41.0, 42.0]
+
+    level_runs.undo(name)
+
+    assert recorded(database_of_a_level) == before
+    assert stored(database_of_a_level, USED, "sum") == [12.0, 24.0]
+
+
+def test_undoing_a_remap_to_now_carries_the_sums_compiled_since_on_from_the_old_ones(level_runs, database_of_a_level):
+    name, _ = level_runs.remap(DOUBLE, LEVEL, NINE, None, [USED])
+    add_five_minute_sums(database_of_a_level, ELEVEN + timedelta(minutes=30), *range(49, 55))
+    compile_hour(database_of_a_level, ELEVEN)
+
+    level_runs.undo(name)
+
+    assert stored(database_of_a_level, USED, "sum") == [12.0, 24.0, 36.0]
+    assert stored(database_of_a_level, USED, "sum", "statistics_short_term") == list(range(1, 37))
+
+
+def test_a_remap_committed_just_before_a_crash_can_be_undone(level_runs, database_of_a_level, tmp_path):
+    before = recorded(database_of_a_level)
+    name, _ = level_runs.remap(DOUBLE, LEVEL, NINE, None, [USED])
+    die_around_the_commit(tmp_path)
+
+    level_runs.undo(name)
+
+    assert recorded(database_of_a_level) == before
+
+
+def test_a_remap_a_crash_kept_from_committing_isnt_undone_after_the_next_compile(
+    level_runs, database_of_a_level, tmp_path
+):
+    untouched = tmp_path / "untouched.db"
+    shutil.copy(database_of_a_level, untouched)
+    name, _ = level_runs.remap(DOUBLE, LEVEL, NINE, None, [USED])
+    die_around_the_commit(tmp_path)
+    shutil.copy(untouched, database_of_a_level)
+    add_five_minute_sums(database_of_a_level, ELEVEN + timedelta(minutes=30), 31)
+
+    with pytest.raises(RewriteError, match="no rewrite or remap"):
+        level_runs.undo(name)
+
+
+def test_a_dry_run_of_a_remap_gives_the_counts_of_the_write_and_leaves_no_trace(level_runs, database_of_a_level, tmp_path):
+    before = recorded(database_of_a_level)
+    dry_run = level_runs.preview_remap(DOUBLE, LEVEL, NINE, ELEVEN, [USED])
+    assert recorded(database_of_a_level) == before and not (tmp_path / "runs").exists()
+
+    _, result = level_runs.remap(DOUBLE, LEVEL, NINE, ELEVEN, [USED])
+    assert [dataclasses.replace(write, backup_id=None) for write in result.writes] == dry_run.writes

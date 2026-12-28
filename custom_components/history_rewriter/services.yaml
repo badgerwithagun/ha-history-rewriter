@@ -70,6 +70,36 @@ rewrite:
       default: false
       selector:
         boolean:
+remap:
+  fields:
+    statistic_id:
+      required: true
+      example: sensor.my_level
+      selector:
+        statistic:
+    table:
+      required: true
+      example: "old,new\n0,0\n50,60\n100,110"
+      selector:
+        text:
+          multiline: true
+    sums:
+      example: '["sensor.my_level_used"]'
+      selector:
+        statistic:
+          multiple: true
+    start:
+      example: "2026-11-01 00:00:00"
+      selector:
+        datetime:
+    end:
+      example: "2026-12-01 00:00:00"
+      selector:
+        datetime:
+    write:
+      default: false
+      selector:
+        boolean:
 undo:
   fields:
     backup:

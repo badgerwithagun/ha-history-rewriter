@@ -7,7 +7,7 @@ Have you ever fixed a bug in a Home Assistant template sensor, or changed the fo
 ha-history-rewriter comes in two parts:
 
 * A Python CLI which allows you to backtest your new template against old data to confirm that it does what it's supposed to do, to rewrite your history to look as if the new definition had always been active, and to update history to reflect other changes, such as moving the history from one sensor to another.
-* A Home Assistant integration which allows you to do all this from the comfort of the Home Assistant UI. It does everything but `remap`: use the CLI for that.
+* A Home Assistant integration which allows you to do all this from the comfort of the Home Assistant UI.
 
 # Table of contents
 
@@ -36,6 +36,7 @@ ha-history-rewriter comes in two parts:
 - [Home Assistant Integration](#home-assistant-integration)
   - [Backtest from Home Assistant](#backtest-from-home-assistant)
   - [Rewrite from Home Assistant](#rewrite-from-home-assistant)
+  - [Remap from Home Assistant](#remap-from-home-assistant)
   - [Undo, export and restore from Home Assistant](#undo-export-and-restore-from-home-assistant)
 
 # Getting Started
@@ -430,7 +431,7 @@ Puts back what a `rewrite` or `remap` replaced, for each backup in the files, in
 
 # Home Assistant Integration
 
-The `history_rewriter` integration backtests, rewrites, exports and restores history from inside Home Assistant, with no access token, no Spook and no command line. It can't `remap` yet: use the command line for that. It needs Home Assistant 2026.12 or later, and writes only to the default SQLite database.
+The `history_rewriter` integration backtests, rewrites, remaps, exports and restores history from inside Home Assistant, with no access token, no Spook and no command line. It needs Home Assistant 2026.12 or later, and writes only to the default SQLite database.
 
 [![Open your Home Assistant instance and open a repository in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=badgerwithagun&repository=ha-history-rewriter&category=integration)
 
@@ -448,7 +449,8 @@ Its actions run from Developer tools, scripts or automations, for administrators
 |---|---|---|
 | `backtest` | Replays a template sensor, and compares the result with its history | no |
 | `rewrite` | Replaces the sensor's history with the replay | only with `write: true` |
-| `undo` | Puts back what a rewrite replaced | yes |
+| `remap` | Converts a measurement's history through a table of old values and new ones | only with `write: true` |
+| `undo` | Puts back what a rewrite or remap replaced | yes |
 | `export` | Saves a statistic's history as a backup | no |
 | `restore` | Puts a backup back | yes |
 
@@ -489,9 +491,34 @@ response_variable: rewrite
 
 - **Period:** as for the command line with `--recorder-db` (see [Rewrite](#rewrite)). Without `end`, it runs to now, and replaces recent states and 5-minute statistics too. It can run at any time in the hour.
 - **`utility_meters`:** a mapping of statistic ID to cycle, or to nothing for a meter that never resets. **`energy_costs`:** a mapping of statistic ID to a price per unit, or to a price sensor.
-- **Response:** `backup`, the name to give `undo`; `statistics`, with the hours overwritten, added and cleared in each; and what `backtest` gives. A dry run lists in `refusals` why a write would be refused. On a database other than SQLite, it can't count recorded states or 5-minute statistics.
+- **Response:** `backup`, the name to give `undo`; `statistics`, with the hours overwritten, added and cleared in each; and what `backtest` gives. A dry run lists in `refusals` why a write would be refused.
 - **All or nothing:** each write is one transaction on the recorder's own thread. If anything fails, or Home Assistant stops part way, no history changes. States recorded meanwhile wait for it: rewriting 15 months with 10 days of states took 2 seconds on a fast machine.
 - **Untested versions:** the recorder's tables can change in a new Home Assistant release. The integration refuses to write to a version of them it hasn't been tested with, and still runs backtests and dry runs.
+
+## Remap from Home Assistant
+
+`history_rewriter.remap` converts a measurement through a table, as the command line does (see [Remap](#remap)). Run it without `write` first: that is a dry run, which gives the counts but changes nothing.
+
+```yaml
+action: history_rewriter.remap
+data:
+  statistic_id: sensor.level
+  table: |
+    0,0
+    50,60
+    100,110
+  sums:
+    - sensor.used
+    - sensor.used_cost
+  write: true
+response_variable: remap
+```
+
+- **`table`:** what the command line's CSV file holds, an old value and its new one on each line.
+- **`sums`:** the totals that count the measurement's changes, as `--sum` takes.
+- **Period:** optional `start` and `end`, on the hour. Without `end`, it runs to now, at any time in the hour. Change the sensor's formula straight afterwards, because values recorded in between are still the old formula's.
+- **Response:** `backup`, the name to give `undo`; `hourly_end` and `recent_end`, where the converted hourly statistics end, and where the 5-minute statistics and states do; and `statistics`, with the rows and states converted in each, and the values outside the table. A dry run lists in `refusals` why a write would be refused.
+- **All or nothing:** as for a rewrite, on the same versions of the recorder's tables.
 
 ## Undo, export and restore from Home Assistant
 
@@ -502,7 +529,7 @@ data:
 ```
 
 - **Folder:** backups, and the log `undo` reads, `rewrites.jsonl`, are in `history_rewriter` in Home Assistant's config folder. To choose another, use **Configure** under Settings > Devices & services > History Rewriter. The files are the command line's, so either can undo the other's runs. For the integration to undo the command line's, choose the folder that holds them, with the log named `rewrites.jsonl`.
-- **`undo`** takes a `backup` name from a rewrite, and puts back everything that rewrite replaced.
+- **`undo`** takes a `backup` name from a rewrite or remap, and puts back everything that run replaced.
 - **`export`** takes a `statistic_id`, and optional `start` and `end` on the hour. It saves the hourly statistics with the recorded states and 5-minute statistics, by default from the first hour to the last whole one. It responds with the `backup` name.
 - **`restore`** takes a `backup` name, and replaces its period with what it holds. It first saves what is there now as another backup, named in `replaced`: restore that one to go back. It refuses if the statistic's unit has changed since the backup was made.
 - **Moving history to another sensor:** edit the backup as [above](#moving-history-to-another-sensor). Only its hourly statistics are restored, as its recorded states are the old sensor's. The new sensor must have statistics of its own already.

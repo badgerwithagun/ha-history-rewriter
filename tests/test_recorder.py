@@ -6,7 +6,9 @@ import pytest
 from ha_history_rewriter import HomeAssistantClient
 from ha_history_rewriter.backup import export_statistic, restore
 from ha_history_rewriter.reader import UnknownStatisticError
-from ha_history_rewriter.recorder import RecorderDatabase, RecorderError, Snapshot
+from ha_history_rewriter.recorder import RecorderError, Snapshot
+from ha_history_rewriter.recorder_database import RecorderDatabase
+from ha_history_rewriter.spook_writer import SpookWriter, wait_until_cleared
 from ha_history_rewriter.rewrite import RewriteError, UndoError
 from recorder_tables import clear_like_home_assistant, make_recorder, recorded
 from test_backtest import hourly, measurement, utc
@@ -149,22 +151,16 @@ def test_export_and_restore_take_the_recorders_rows_and_states_too(home_assistan
     before = recorded(millimetres)
     with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
         backup = export_statistic(
-            client, "sensor.distance_millimetres", utc(2026, 11, 27, 9), utc(2026, 11, 27, 11), millimetres
+            client, "sensor.distance_millimetres", utc(2026, 11, 27, 9), utc(2026, 11, 27, 11),
+            RecorderDatabase(millimetres),
         )
         assert backup["recorder"]["states"]
         database = sqlite3.connect(millimetres)
         database.execute("delete from states where state_id = 2")
         database.execute("update statistics_short_term set mean = 9 where id = 1")
         database.commit()
-        restore(client, backup, recorder=millimetres)
+        restore(SpookWriter(client, millimetres), backup)
     assert recorded(millimetres) == before
-
-
-def test_restore_refuses_a_backup_exported_without_the_recorder(home_assistant, tmp_path, millimetres):
-    with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
-        backup = export_statistic(client, "sensor.distance_millimetres", utc(2026, 11, 27, 9), utc(2026, 11, 27, 11))
-        with pytest.raises(RecorderError, match="without the recorder"):
-            restore(client, backup, recorder=millimetres)
 
 
 @pytest.fixture
@@ -178,9 +174,16 @@ def calling(tmp_path):
     )
 
 
+def export_calling(client, calling, tables=True):
+    return export_statistic(
+        client, "binary_sensor.calling", utc(2026, 11, 27, 9), utc(2026, 11, 27, 10),
+        RecorderDatabase(calling) if tables else None,
+    )
+
+
 def test_an_entity_without_statistics_is_exported_with_its_recorded_states_alone(home_assistant, calling):
     with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
-        backup = export_statistic(client, "binary_sensor.calling", utc(2026, 11, 27, 9), utc(2026, 11, 27, 10), calling)
+        backup = export_calling(client, calling)
     assert backup["metadata"] is None
     assert backup["rows"] == []
     assert [state["state"] for state in backup["recorder"]["states"]] == ["on", "off"]
@@ -189,11 +192,11 @@ def test_an_entity_without_statistics_is_exported_with_its_recorded_states_alone
 def test_a_states_only_backup_restores_the_states_as_they_were(home_assistant, calling):
     before = recorded(calling)
     with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
-        backup = export_statistic(client, "binary_sensor.calling", utc(2026, 11, 27, 9), utc(2026, 11, 27, 10), calling)
+        backup = export_calling(client, calling)
         database = sqlite3.connect(calling)
         database.execute("delete from states where state_id in (2, 3)")
         database.commit()
-        log_entry = restore(client, backup, recorder=calling)
+        log_entry = restore(SpookWriter(client, calling), backup)
     assert recorded(calling) == before
     assert log_entry["states_only"] is True
     assert log_entry["row_count"] == 0
@@ -201,9 +204,9 @@ def test_a_states_only_backup_restores_the_states_as_they_were(home_assistant, c
 
 def test_an_edited_states_only_backup_removes_a_false_change(home_assistant, calling):
     with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
-        backup = export_statistic(client, "binary_sensor.calling", utc(2026, 11, 27, 9), utc(2026, 11, 27, 10), calling)
+        backup = export_calling(client, calling)
         backup["recorder"]["states"] = []
-        restore(client, backup, recorder=calling)
+        restore(SpookWriter(client, calling), backup)
     assert states_of(calling, 1) == [(at(8, 30), "off"), (at(10, 30), "on")]
     states = {state["state_id"]: state for state in recorded(calling)[0]}
     assert states[4]["old_state_id"] == 1
@@ -211,9 +214,9 @@ def test_an_edited_states_only_backup_removes_a_false_change(home_assistant, cal
 
 def test_a_state_left_out_of_a_backup_has_the_next_one_linked_to_the_one_before(home_assistant, calling):
     with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
-        backup = export_statistic(client, "binary_sensor.calling", utc(2026, 11, 27, 9), utc(2026, 11, 27, 10), calling)
+        backup = export_calling(client, calling)
         backup["recorder"]["states"] = [state for state in backup["recorder"]["states"] if state["state"] != "on"]
-        restore(client, backup, recorder=calling)
+        restore(SpookWriter(client, calling), backup)
     assert states_of(calling, 1) == [(at(8, 30), "off"), (at(9, 7, 10), "off"), (at(10, 30), "on")]
     states = {state["state_id"]: state for state in recorded(calling)[0]}
     assert states[3]["old_state_id"] == 1
@@ -223,27 +226,61 @@ def test_a_state_left_out_of_a_backup_has_the_next_one_linked_to_the_one_before(
 def test_an_entity_without_statistics_needs_the_recorder_to_export(home_assistant, calling):
     with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
         with pytest.raises(UnknownStatisticError, match="No statistics found for binary_sensor.calling"):
-            export_statistic(client, "binary_sensor.calling", utc(2026, 11, 27, 9), utc(2026, 11, 27, 10))
+            export_calling(client, calling, tables=False)
 
 
 def test_an_entity_with_no_statistics_or_states_isnt_exported(home_assistant, calling):
     with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
         with pytest.raises(UnknownStatisticError, match="No statistics or recorded states found for binary_sensor.other"):
-            export_statistic(client, "binary_sensor.other", utc(2026, 11, 27, 9), utc(2026, 11, 27, 10), calling)
+            export_statistic(
+                client, "binary_sensor.other", utc(2026, 11, 27, 9), utc(2026, 11, 27, 10), RecorderDatabase(calling)
+            )
 
 
 def test_a_states_only_backup_needs_the_recorder_to_restore(home_assistant, calling):
     with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
-        backup = export_statistic(client, "binary_sensor.calling", utc(2026, 11, 27, 9), utc(2026, 11, 27, 10), calling)
+        backup = export_calling(client, calling)
         with pytest.raises(RecorderError, match="holds only recorded states"):
-            restore(client, backup)
+            restore(SpookWriter(client, calling), backup, with_recent=False)
+
+
+def test_restore_reads_the_first_remaps_format_before_home_assistant_clears_the_rows(
+    home_assistant, millimetres
+):
+    before = recorded(millimetres)
+    with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
+        backup = export_statistic(
+            client, "sensor.distance_millimetres", utc(2026, 11, 27, 9), utc(2026, 11, 27, 11),
+            RecorderDatabase(millimetres),
+        )
+        database = sqlite3.connect(millimetres)
+        database.execute("update states set state = '99' where state_id = 2")
+        database.execute("update statistics_short_term set mean = 9 where id = 1")
+        database.commit()
+        saved = backup["recorder"]
+        backup["recorder"] = {
+            "statistic_id": saved["statistic_id"], "cutoff": saved["end"],
+            "states": [[state["state_id"], state["state"]] for state in saved["states"]],
+            "five_minute_rows": [
+                [row[name] for name in ("id", "mean", "min", "max", "sum")] for row in saved["five_minute_rows"]
+            ],
+        }
+        restore(SpookWriter(client, millimetres), backup)
+    assert recorded(millimetres) == before
+
+
+def test_restore_refuses_a_backup_exported_without_the_recorder(home_assistant, tmp_path, millimetres):
+    with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
+        backup = export_statistic(client, "sensor.distance_millimetres", utc(2026, 11, 27, 9), utc(2026, 11, 27, 11))
+        with pytest.raises(RecorderError, match="without the recorder"):
+            restore(SpookWriter(client, millimetres), backup)
 
 
 def test_rows_arent_written_until_home_assistant_has_cleared_them(tmp_path):
     path = make_recorder(tmp_path / "home-assistant_v2.db", [], [("sensor.level", at(9), 1.0, 1.0, 1.0, None, None)])
     with pytest.raises(RecorderError, match="hadn't cleared"):
-        RecorderDatabase(path).wait_until_cleared(
-            "sensor.level", datetime.fromtimestamp(at(9), timezone.utc), datetime.fromtimestamp(at(10), timezone.utc),
+        wait_until_cleared(
+            RecorderDatabase(path), "sensor.level", datetime.fromtimestamp(at(9), timezone.utc), datetime.fromtimestamp(at(10), timezone.utc),
             timeout=0,
         )
 
@@ -252,14 +289,15 @@ def test_only_the_whole_hours_home_assistant_clears_are_waited_for(home_assistan
     with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
         half_past = utc(2026, 11, 27, 9, 30)
         backup = export_statistic(
-            client, "sensor.distance_millimetres", half_past, utc(2026, 11, 27, 11), millimetres
+            client, "sensor.distance_millimetres", half_past, utc(2026, 11, 27, 11),
+            RecorderDatabase(millimetres),
         )
         database = sqlite3.connect(millimetres)
         database.execute(
             "insert into statistics_short_term (metadata_id, start_ts, mean) values (?, ?, 9)", (MILLIMETRES, at(9, 40))
         )
         database.commit()
-        restore(client, backup, recorder=millimetres)
+        restore(SpookWriter(client, millimetres), backup)
     assert at(9, 40) not in rows_of(millimetres, MILLIMETRES, "mean")
 
 

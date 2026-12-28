@@ -13,38 +13,34 @@ from zoneinfo import ZoneInfo
 from .backup import (
     CIRCULAR_MEAN,
     PendingLog,
-    UnsupportedVersionError,
     append_to_log,
     backup_id,
     export_statistic,
     legacy_backup_name,
     read_log,
     read_statistic,
-    replace_period,
-    require_range_clear,
+    replace_from_backup,
     write_backup,
 )
 from .reader import EARLIEST, HistoryReader, HomeAssistantError, UnknownStatisticError
-from .recorder import RecorderDatabase, Snapshot, new_five_minute_row, new_state, open_database, restore_snapshot
+from .recorder import (
+    RecorderTables, Snapshot, is_first_format, new_five_minute_row, new_state, restore_first_format,
+)
 
 if TYPE_CHECKING:
     # Replay needs the homeassistant package and PyYAML; undo and remap, which share this module, don't
     from .backtest import BacktestResult
-    from .client import HomeAssistantClient
     from .settings import SettingsSection
+    from .writer import HistoryWriter
 
 MEASUREMENT_FIELDS = ("mean", "min", "max")
 SUM_FIELDS = ("state", "sum")
-BATCH_SIZE = 1000
-"""Rows per import call: about 100 kB, well inside the 4 MB a Home Assistant WebSocket message may be."""
 CYCLES = ("hourly", "daily", "weekly", "monthly", "quarterly", "yearly")
 """The utility meter cycles emulated, which reset on the hour; an offset or cron pattern isn't."""
 RECORDER_MARGIN = timedelta(minutes=15)
 """Hours that ended more recently may still be being compiled by the recorder, which would overwrite them."""
 COMPILED_AFTER = timedelta(seconds=20)
 """The recorder has compiled a 5-minute period, and an hour, by this long after it ends."""
-HOUR_LEFT = timedelta(minutes=10)
-"""A run to now writes only with this much of the hour left, so the recorder doesn't compile the hour meanwhile."""
 """Before any statistic: where the search for the row before a period ends."""
 
 
@@ -73,12 +69,6 @@ class StatisticWrite:
     """Recorded states it holds for those hours, afterwards."""
     recorder_seconds: float | None = None
     """How long the recorder's database was locked for the write."""
-
-
-@dataclass(frozen=True, kw_only=True)
-class RewriteResult(StatisticWrite):
-    backtest: BacktestResult
-    derived: list[StatisticWrite]
 
 
 @dataclass(frozen=True)
@@ -134,13 +124,6 @@ class EnergyCost:
 
     def cycle_start(self, local_time: datetime) -> None:
         return None
-
-
-@dataclass(frozen=True)
-class _RecorderWrite:
-    database: RecorderDatabase
-    snapshot: Snapshot
-    """What the hours replayed from states will hold: the replay's 5-minute rows and states."""
 
 
 @dataclass
@@ -219,46 +202,6 @@ class RewritePlan:
     @property
     def target(self) -> StatisticPlan:
         return self.statistics[0]
-
-
-def rewrite(
-    client: HomeAssistantClient,
-    template: str,
-    period_start: datetime,
-    period_end: datetime | None,
-    *,
-    backup: TextIO | None = None,
-    log_file: Path | None = None,
-    write: bool = False,
-    settings: list[SettingsSection] | None = None,
-    sensor: str | None = None,
-    statistics_only: bool = False,
-    derived: list[UtilityMeter | EnergyCost] | None = None,
-    recorder: Path | None = None,
-    now: datetime | None = None,
-    batch_size: int = BATCH_SIZE,
-) -> RewriteResult:
-    """Plans a rewrite and, with write, applies it.
-
-    With the recorder's database, the hours replayed from states end up holding the replay's 5-minute rows and
-    states. A period_end of None needs it. A write needs backup, which each statistic's backup is written to before
-    it is changed, and log_file, which undo reads.
-    """
-    if write and (backup is None or log_file is None):
-        raise RewriteError("A write needs a backup and a log file")
-    if period_end is None and recorder is None:
-        raise RewriteError("A period to now restates 5-minute rows and states too: give the recorder's database")
-    plan = plan_rewrite(
-        client, template, period_start, period_end,
-        settings=settings, sensor=sensor, statistics_only=statistics_only, derived=derived, now=now,
-    )
-    if write:
-        writes = apply_rewrite(
-            plan, client, backup=backup, log_file=log_file, recorder=recorder, now=now, batch_size=batch_size
-        )
-    else:
-        writes = preview_rewrite(plan, client, recorder)
-    return RewriteResult(**vars(writes[0]), backtest=plan.backtest, derived=writes[1:])
 
 
 def plan_rewrite(
@@ -352,80 +295,52 @@ def plan_rewrite(
 
 def apply_rewrite(
     plan: RewritePlan,
-    client: HomeAssistantClient,
+    writer: HistoryWriter,
     *,
     backup: TextIO,
     log_file: Path | PendingLog,
-    recorder: Path | RecorderDatabase | None = None,
-    now: datetime | None = None,
-    batch_size: int = BATCH_SIZE,
 ) -> list[StatisticWrite]:
-    """Writes the plan through client, and the recorder's database if given.
-
-    Refuses before anything is written, for any statistic of the plan.
-    """
-    if plan.to_now and recorder is None:
+    """Refuses before anything is written, for any statistic of the plan."""
+    if plan.to_now and writer.tables is None:
         raise RewriteError("A plan to now holds 5-minute rows and states too: give the recorder's database")
-    for refusals in _refusals(plan, client).values():
+    for refusals in _refusals(plan, writer).values():
         raise RewriteError(" ".join(refusals))
-    recorder_write = _recorder_write(plan, recorder)
-    if plan.to_now and not client.recorder_waits:
-        # The replay may have taken minutes: the hour must not be compiled while the writes are made
-        _require_hour_left(plan.target.period_end, now or datetime.now(timezone.utc))
+    recent = _recent(plan, writer)
     return [
-        _write(
-            client, statistic, backup, log_file, plan.template_sha256, batch_size,
-            recorder_write if statistic is plan.target else None,
-        )
+        _write(writer, statistic, backup, log_file, plan.template_sha256, recent if statistic is plan.target else None)
         for statistic in plan.statistics
     ]
 
 
-def preview_rewrite(
-    plan: RewritePlan, client: HomeAssistantClient | None = None, recorder: Path | RecorderDatabase | None = None
-) -> list[StatisticWrite]:
-    """What apply_rewrite would write or refuse, or without a client, what the plan alone tells of that."""
-    refusals = _refusals(plan, client) if client else plan.refusals
-    recorder_write = _recorder_write(plan, recorder)
+def preview_rewrite(plan: RewritePlan, writer: HistoryWriter) -> list[StatisticWrite]:
+    """What apply_rewrite would write or refuse."""
+    refusals = _refusals(plan, writer)
+    recent = _recent(plan, writer)
     return [
         _statistic_write(
-            statistic, None, refusals.get(statistic.statistic_id, []),
-            recorder_write if statistic is plan.target else None,
+            statistic, None, refusals.get(statistic.statistic_id, []), recent if statistic is plan.target else None
         )
         for statistic in plan.statistics
     ]
 
 
-def _refusals(plan: RewritePlan, client: HomeAssistantClient) -> dict[str, list[str]]:
-    """The plan's, and those of a Home Assistant that can't clear a period."""
+def _refusals(plan: RewritePlan, writer: HistoryWriter) -> dict[str, list[str]]:
     refusals = {statistic_id: list(reasons) for statistic_id, reasons in plan.refusals.items()}
     for statistic in plan.statistics:
-        try:
-            require_range_clear(client, statistic.statistic_id)
-        except UnsupportedVersionError as error:
-            refusals.setdefault(statistic.statistic_id, []).append(str(error))
+        if refusal := writer.refusal(statistic.statistic_id):
+            refusals.setdefault(statistic.statistic_id, []).append(refusal)
     return refusals
 
 
-def _recorder_write(plan: RewritePlan, recorder: Path | RecorderDatabase | None) -> _RecorderWrite | None:
-    if recorder is None or plan.replayed_states is None:
+def _recent(plan: RewritePlan, writer: HistoryWriter) -> Snapshot | None:
+    if writer.tables is None or plan.replayed_states is None:
         return None
-    database = open_database(recorder)
     fields = SUM_FIELDS if plan.target.has_sum else MEASUREMENT_FIELDS
-    return _RecorderWrite(database, _replay_snapshot(database, plan.target.statistic_id, plan.replayed_states, fields))
-
-
-def _require_hour_left(hour: datetime, now: datetime):
-    if now >= hour + timedelta(hours=1) - HOUR_LEFT:
-        raise RewriteError(
-            f"The recorder compiles the hour from {hour.isoformat()} at its end, less than "
-            f"{HOUR_LEFT.total_seconds() / 60:.0f} minutes away, and a run to now must write before then: "
-            f"run it again after {(hour + timedelta(hours=1) + COMPILED_AFTER).isoformat()}"
-        )
+    return _replay_snapshot(writer.tables, plan.target.statistic_id, plan.replayed_states, fields)
 
 
 def _replay_snapshot(
-    database: RecorderDatabase, statistic_id: str, replayed: ReplayedStates, fields: tuple[str, ...]
+    tables: RecorderTables, statistic_id: str, replayed: ReplayedStates, fields: tuple[str, ...]
 ) -> Snapshot:
     """The replay's 5-minute rows, and a state at each change of its value, for the hours replayed from states.
 
@@ -433,14 +348,14 @@ def _replay_snapshot(
     entity the recorder has never recorded a state for gets none.
     """
     start, end = replayed.timeline[0][0], replayed.end
-    metadata_id = database.statistic_metadata_id(statistic_id)
+    metadata_id = tables.statistic_metadata_id(statistic_id)
     rows = [
         new_five_minute_row(metadata_id, at, {name: row[name] for name in fields})
         for at, row in sorted(replayed.five_minute_rows.items())
     ]
     states = []
-    if like := database.latest_state(statistic_id):
-        before = database.last_state_before(statistic_id, start)
+    if like := tables.latest_state(statistic_id):
+        before = tables.last_state_before(statistic_id, start)
         previous = before["state"] if before else None
         for at, value in replayed.timeline:
             text = "unavailable" if value is None else repr(value)
@@ -547,7 +462,7 @@ def _statistic_write(
     plan: StatisticPlan,
     backup_key: str | None,
     refusals: list[str],
-    changes: _RecorderWrite | None = None,
+    recent: Snapshot | None = None,
     recorder_seconds: float | None = None,
 ) -> StatisticWrite:
     return StatisticWrite(
@@ -559,34 +474,33 @@ def _statistic_write(
         backup_id=backup_key,
         sum_adjustment=plan.sum_adjustment,
         refusals=refusals,
-        five_minute_rows=len(changes.snapshot.five_minute_rows) if changes else 0,
-        states=len(changes.snapshot.states) if changes else 0,
+        five_minute_rows=len(recent.five_minute_rows) if recent else 0,
+        states=len(recent.states) if recent else 0,
         recorder_seconds=recorder_seconds,
     )
 
 
 def _write(
-    client: HomeAssistantClient,
+    writer: HistoryWriter,
     plan: StatisticPlan,
     backup_stream: TextIO,
     log_file: Path | PendingLog,
     template_sha256: str,
-    batch_size: int,
-    changes: _RecorderWrite | None = None,
+    recent: Snapshot | None = None,
 ) -> StatisticWrite:
-    """Backs up, logs, shifts the later sums, clears the period, imports, then writes the recorder's database.
+    """Backs up, logs, shifts the later sums, then replaces the period.
 
     Undo recovers from a failure at any step after the log entry, from the backups.
     """
-    backup = export_statistic(client, plan.statistic_id, plan.period_start, plan.period_end)
-    if changes:
+    backup = export_statistic(writer, plan.statistic_id, plan.period_start, plan.period_end)
+    if recent:
         # A run to now replaces 5-minute rows and states past the period's last hour, up to the snapshot's end
-        backup["recorder"] = changes.database.snapshot(
-            plan.statistic_id, plan.period_start, max(plan.period_end, changes.snapshot.end)
+        backup["recorder"] = writer.tables.snapshot(
+            plan.statistic_id, plan.period_start, max(plan.period_end, recent.end)
         ).to_json()
     write_backup(backup, backup_stream)
     backup_key = backup_id(backup)
-    client.require_importable(backup["metadata"])
+    writer.require_writable(backup["metadata"])
     rows = [{"start": hour.isoformat()} | row for hour, row in sorted(plan.rows.items())]
     log_entry = {
         "time": datetime.now(timezone.utc).isoformat(),
@@ -609,34 +523,26 @@ def _write(
     append_to_log(log_file, log_entry)
     if plan.sum_adjustment:
         _shift_sums(
-            client, log_file, backup_key, plan.statistic_id, plan.shift_start, plan.sum_adjustment,
-            backup["metadata"]["unit_of_measurement"],
+            writer, log_file, backup_key, backup["metadata"], plan.shift_start, plan.sum_adjustment
         )
-    client.clear_statistics(plan.statistic_id, plan.period_start, plan.period_end)
-    for batch_start in range(0, len(rows), batch_size):
-        client.import_statistics(backup["metadata"], rows[batch_start:batch_start + batch_size])
-    recorder_seconds = None
-    if changes:
-        changes.database.wait_until_cleared(plan.statistic_id, plan.period_start, plan.period_end)
-        recorder_seconds = changes.database.replace(changes.snapshot, hours_from=plan.period_end)
-    return _statistic_write(plan, backup_key, [], changes, recorder_seconds)
+    recorder_seconds = writer.replace_period(backup["metadata"], plan.period_start, plan.period_end, rows, recent)
+    return _statistic_write(plan, backup_key, [], recent, recorder_seconds)
 
 
 def _shift_sums(
-    client: HomeAssistantClient,
+    writer: HistoryWriter,
     log_file: Path | PendingLog,
     backup_key: str,
-    statistic_id: str,
+    metadata: dict,
     start: datetime,
     adjustment: float,
-    unit: str | None,
 ):
     """Logged before and after, so undo knows whether it was made, or that it can't tell."""
-    shift = {"statistic_id": statistic_id, "backup": backup_key, "start_time": start.isoformat(),
+    shift = {"statistic_id": metadata["statistic_id"], "backup": backup_key, "start_time": start.isoformat(),
              "adjustment": adjustment}
     append_to_log(log_file, {"time": datetime.now(timezone.utc).isoformat(), "action": "sum_adjusting"} | shift)
     try:
-        client.adjust_sum_statistics(statistic_id, start, adjustment, unit)
+        writer.shift_sums(metadata, start, adjustment)
     except HomeAssistantError:
         append_to_log(log_file, {"time": datetime.now(timezone.utc).isoformat(), "action": "sum_adjust_failed"} | shift)
         raise
@@ -647,12 +553,7 @@ class UndoError(RewriteError):
     pass
 
 
-def undo(
-    client: HomeAssistantClient,
-    backup: dict,
-    log_file: Path | PendingLog,
-    recorder: Path | RecorderDatabase | None = None,
-) -> dict:
+def undo(writer: HistoryWriter, backup: dict, log_file: Path | PendingLog) -> dict:
     """Undoes the rewrite or remap that made backup: shifts back the sums it shifted, then restores the backup.
 
     A run that wrote the recorder's database needs it to put back its 5-minute rows and states. It can be repeated to
@@ -665,15 +566,13 @@ def undo(
     if snapshot is None and "recorder_backup_file" in rewrite_entry:
         # Versions before backups held their recorder snapshot kept it in a file the log entry names
         snapshot = json.loads(Path(rewrite_entry["recorder_backup_file"]).read_text())
-    if snapshot is not None and recorder is None:
+    if snapshot is not None and writer.tables is None:
         raise UndoError(
             f"The run backed up as {backup_key} also wrote the recorder's 5-minute rows and states: "
             "give the recorder's database to put them back"
         )
-    try:
-        require_range_clear(client, statistic_id)
-    except UnsupportedVersionError as error:
-        raise UndoError(str(error))
+    if refusal := writer.refusal(statistic_id):
+        raise UndoError(refusal)
     log_entry = {
         "time": datetime.now(timezone.utc).isoformat(),
         "action": "undo",
@@ -686,19 +585,24 @@ def undo(
     append_to_log(log_file, log_entry)
     if shifted := sum(shift["adjustment"] for shift in shifts_made):
         _shift_sums(
-            client, log_file, backup_key, statistic_id, datetime.fromisoformat(shifts_made[0]["start_time"]),
-            -shifted, backup["metadata"]["unit_of_measurement"],
+            writer, log_file, backup_key, backup["metadata"], datetime.fromisoformat(shifts_made[0]["start_time"]),
+            -shifted,
         )
+    first_format = snapshot is not None and is_first_format(snapshot)
+    recent = Snapshot.from_json(snapshot) if snapshot is not None and not first_format else None
     if rewrite_entry["action"] == "remap":
-        # A remap keeps the backup's hours, so importing it puts them back without clearing the 5-minute rows
-        if backup["rows"]:
-            client.import_statistics(backup["metadata"], backup["rows"])
-        if snapshot is not None:
-            restore_snapshot(recorder, snapshot)
+        # A remap keeps the backup's hours, so writing them puts them back without clearing the 5-minute rows
+        writer.write_hours(backup["metadata"], backup["rows"])
+        if recent is not None:
+            period_end = datetime.fromisoformat(backup["period_end"])
+            # After a period with an end, _shift_sums has shifted the later sums back already
+            hours_from = period_end if recent.end > period_end else None
+            # A remap adds no rows, so any after the backup's last were compiled since
+            writer.tables.replace(recent, hours_from, rows_end=recent.last_row_end)
     else:
-        replace_period(client, backup)
-        if snapshot is not None:
-            restore_snapshot(recorder, snapshot, cleared_until=datetime.fromisoformat(backup["period_end"]))
+        replace_from_backup(writer, backup, recent)
+    if first_format:
+        restore_first_format(writer.tables, snapshot)
     return log_entry
 
 
