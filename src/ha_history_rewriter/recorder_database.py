@@ -7,6 +7,7 @@ commits wait for it, and can fail if it is held for long: each write is one shor
 import sqlite3
 from collections.abc import Iterable
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .recorder import RecorderError, RecorderTables, Table
@@ -20,6 +21,10 @@ class RecorderDatabase(RecorderTables):
             raise RecorderError(f"No recorder database at {path}")
         self.connection = sqlite3.connect(path, timeout=timeout)
         self.connection.row_factory = sqlite3.Row
+
+    def last_compile(self) -> datetime | None:
+        [start] = self.connection.execute("select max(start) from statistics_runs").fetchone()
+        return None if start is None else datetime.fromisoformat(start).replace(tzinfo=timezone.utc)
 
     @contextmanager
     def transaction(self):

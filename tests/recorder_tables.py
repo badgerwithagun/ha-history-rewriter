@@ -37,6 +37,7 @@ SCHEMA = """
         last_reset_ts float, mean_weight float, primary key (id),
         foreign key(metadata_id) references statistics_meta (id) on delete cascade
     );
+    create table statistics_runs (run_id integer not null, start datetime, primary key (run_id));
     create unique index ix_statistics_statistic_id_start_ts on statistics (metadata_id, start_ts);
 """
 

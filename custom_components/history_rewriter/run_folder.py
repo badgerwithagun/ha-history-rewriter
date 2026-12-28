@@ -14,6 +14,7 @@ from .ha_history_rewriter.backup import (
 )
 from .ha_history_rewriter.reader import UnknownStatisticError, first_hour
 from .ha_history_rewriter.recorder import RecorderError, RecorderTables, Snapshot
+from .ha_history_rewriter.remap import RemapPlan, RemapResult, apply_remap, plan_remap, preview_remap
 from .ha_history_rewriter.rewrite import (
     COMPILED_AFTER, RewriteError, RewritePlan, StatisticWrite, apply_rewrite, preview_rewrite, undo,
 )
@@ -41,6 +42,23 @@ class RunFolder:
                 writes = apply_rewrite(plan, writer, backup=stream, log_file=log)
                 os.fsync(stream.fileno())
         return name, writes
+
+    def preview_remap(
+        self, table: str, statistic_id: str, start: datetime | None, end: datetime | None, sums: list[str]
+    ) -> RemapResult:
+        with self._sessions.read() as writer:
+            return preview_remap(_plan_remap(writer, table, statistic_id, start, end, sums))
+
+    def remap(
+        self, table: str, statistic_id: str, start: datetime | None, end: datetime | None, sums: list[str]
+    ) -> tuple[str, RemapResult]:
+        """Returns the backup's name too. Planned in the write's own transaction, so the plan can't be out of date."""
+        with self._new_backup(statistic_id) as (name, stream):
+            with self._run("remap", name) as (writer, log):
+                plan = _plan_remap(writer, table, statistic_id, start, end, sums)
+                result = apply_remap(plan, writer, backup=stream, log_file=log)
+                os.fsync(stream.fileno())
+        return name, result
 
     def undo(self, name: str) -> list[dict]:
         """Returns the backups it put back."""
@@ -140,7 +158,7 @@ class RunFolder:
         holds_backups = False if False in held else None if None in held else True
         if holds_backups is None:
             append_to_log(self._log, _entry("outcome_unknown", run=last["run"], file=last["file"]))
-        elif holds_backups == (last["run"] != "rewrite"):
+        elif holds_backups == (last["run"] not in ("rewrite", "remap")):
             append_to_log(self._log, *last["entries"])
         else:
             append_to_log(self._log, _entry("rolled_back", run=last["run"], file=last["file"]))
@@ -178,6 +196,16 @@ class RunFolder:
         return backups
 
 
+def _plan_remap(
+    writer: SessionWriter, table: str, statistic_id: str, start: datetime | None, end: datetime | None, sums: list[str]
+) -> RemapPlan:
+    writer.get_statistics_metadata(statistic_id)
+    now = datetime.now(timezone.utc)
+    if (start := start or first_hour(writer, statistic_id, end or now)) is None:
+        raise UnknownStatisticError(f"{statistic_id} has no statistics before {(end or now).isoformat()}: give a start")
+    return plan_remap(writer, table, statistic_id, start, end, sums=sums, tables=writer.tables, now=now)
+
+
 def _entry(action: str, **fields) -> dict:
     return {"time": datetime.now(timezone.utc).isoformat(), "action": action} | fields
 
@@ -191,6 +219,9 @@ def _holds(writer: SessionWriter, backup: dict) -> bool | None:
         return True
     saved = Snapshot.from_json(backup["recorder"])
     current = writer.tables.snapshot(saved.statistic_id, saved.start, saved.end)
+    exported_at = datetime.fromisoformat(backup["exported_at"]).timestamp()
+    # A remap to now ends within 5 minutes that the recorder compiles later
+    current.five_minute_rows = [row for row in current.five_minute_rows if row["created_ts"] <= exported_at]
     purged = False
     for name, columns in (
         ("states", ("last_updated_ts", "state")),

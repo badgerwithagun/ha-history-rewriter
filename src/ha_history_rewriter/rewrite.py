@@ -592,7 +592,11 @@ def undo(writer: HistoryWriter, backup: dict, log_file: Path | PendingLog) -> di
         # A remap keeps the backup's hours, so writing them puts them back without clearing the 5-minute rows
         writer.write_hours(backup["metadata"], backup["rows"])
         if recent is not None:
-            writer.tables.replace(recent)
+            period_end = datetime.fromisoformat(backup["period_end"])
+            # After a period with an end, _shift_sums has shifted the later sums back already
+            hours_from = period_end if recent.end > period_end else None
+            # A remap adds no rows, so any after the backup's last were compiled since
+            writer.tables.replace(recent, hours_from, rows_end=recent.last_row_end)
     else:
         replace_from_backup(writer, backup, recent)
     if first_format:

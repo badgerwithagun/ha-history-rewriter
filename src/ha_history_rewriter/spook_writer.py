@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .backup import CIRCULAR_MEAN, UnsupportedStatisticError
 from .client import HomeAssistantClient
-from .recorder import RecorderError, RecorderTables, Snapshot, first_whole_hour
+from .recorder import FIVE_MINUTES, RecorderError, RecorderTables, Snapshot, first_whole_hour
 from .recorder_database import RecorderDatabase
 from .rewrite import COMPILED_AFTER, RewriteError
 
@@ -20,6 +20,9 @@ CLEAR_TIMEOUT = 60
 """Seconds to wait for the recorder to carry out a clear Home Assistant has queued."""
 HOUR_LEFT = timedelta(minutes=10)
 """A run to now writes only with this much of the hour left, so the recorder doesn't compile the hour meanwhile."""
+COMPILE_SECONDS = int(COMPILED_AFTER.total_seconds())
+WRITE_WINDOW = 150
+"""Seconds after a compile is done in which a remap to now must write the recorder: well before the next one."""
 
 
 class SpookWriter:
@@ -95,6 +98,25 @@ def require_hour_left(hour: datetime, now: datetime):
             f"{HOUR_LEFT.total_seconds() / 60:.0f} minutes away, and a run to now must write before then: "
             f"run it again after {(hour + timedelta(hours=1) + COMPILED_AFTER).isoformat()}"
         )
+
+
+def require_write_window(now: datetime, started_at: datetime | None = None):
+    """Refuses unless now is after the last 5-minute compile and well before the next, and in the same window."""
+    since_boundary = now.timestamp() % FIVE_MINUTES
+    same_window = started_at is None or now.timestamp() // FIVE_MINUTES == started_at.timestamp() // FIVE_MINUTES
+    if not (COMPILE_SECONDS <= since_boundary <= COMPILE_SECONDS + WRITE_WINDOW and same_window):
+        raise RewriteError(
+            f"A period to now must be written between {COMPILE_SECONDS} and {COMPILE_SECONDS + WRITE_WINDOW} seconds "
+            f"after a 5-minute boundary, between the recorder's compiles: it's {since_boundary:.0f}"
+        )
+
+
+def seconds_until_write_window(now: datetime, needed: float = 60) -> float:
+    """How long to wait for a write window with at least needed seconds left in it."""
+    since_boundary = now.timestamp() % FIVE_MINUTES
+    if COMPILE_SECONDS <= since_boundary <= COMPILE_SECONDS + WRITE_WINDOW - needed:
+        return 0.0
+    return (COMPILE_SECONDS - since_boundary) % FIVE_MINUTES
 
 
 def _spook_metadata(metadata: dict) -> dict:
