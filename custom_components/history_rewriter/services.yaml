@@ -30,3 +30,72 @@ backtest:
       default: false
       selector:
         boolean:
+rewrite:
+  fields:
+    entity_id:
+      required: true
+      example: sensor.my_sensor
+      selector:
+        entity:
+          domain: sensor
+    start:
+      example: "2026-11-01 00:00:00"
+      selector:
+        datetime:
+    end:
+      example: "2026-12-01 00:00:00"
+      selector:
+        datetime:
+    template:
+      selector:
+        text:
+          multiline: true
+    settings:
+      example: '{"input_boolean.use_correction": true}'
+      selector:
+        object:
+    statistics_only:
+      default: false
+      selector:
+        boolean:
+    utility_meters:
+      example: '{"sensor.my_sensor_daily": "daily"}'
+      selector:
+        object:
+    energy_costs:
+      example: '{"sensor.my_sensor_cost": 0.25}'
+      selector:
+        object:
+    write:
+      default: false
+      selector:
+        boolean:
+undo:
+  fields:
+    backup:
+      required: true
+      example: sensor.my_sensor_20261228T141005123456Z.jsonl
+      selector:
+        text:
+export:
+  fields:
+    statistic_id:
+      required: true
+      example: sensor.my_sensor
+      selector:
+        statistic:
+    start:
+      example: "2026-11-01 00:00:00"
+      selector:
+        datetime:
+    end:
+      example: "2026-12-01 00:00:00"
+      selector:
+        datetime:
+restore:
+  fields:
+    backup:
+      required: true
+      example: sensor.my_sensor_20261228T141005123456Z.jsonl
+      selector:
+        text:

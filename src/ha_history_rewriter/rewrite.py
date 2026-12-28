@@ -7,23 +7,24 @@ import json
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, TextIO
+from typing import TYPE_CHECKING, Callable, TextIO
 from zoneinfo import ZoneInfo
 
 from .backup import (
+    PendingLog,
     UnsupportedVersionError,
-    _spook_metadata,
-    _spook_row,
+    append_to_log,
     backup_id,
     export_statistic,
     legacy_backup_name,
+    read_log,
     read_statistic,
     replace_period,
     require_range_clear,
     write_backup,
 )
 from .reader import EARLIEST, HistoryReader, HomeAssistantError, UnknownStatisticError
-from .recorder import RecorderDatabase, Snapshot, new_five_minute_row, new_state, restore_snapshot
+from .recorder import RecorderDatabase, Snapshot, new_five_minute_row, new_state, open_database, restore_snapshot
 
 if TYPE_CHECKING:
     # Replay needs the homeassistant package and PyYAML; undo and remap, which share this module, don't
@@ -191,14 +192,25 @@ class StatisticPlan:
 
 
 @dataclass(frozen=True, kw_only=True)
+class ReplayedStates:
+    """The recent hours replayed from recorded states, as a BacktestResult holds them."""
+
+    timeline: list[tuple[datetime, float | None]]
+    five_minute_rows: dict[datetime, dict]
+    end: datetime
+
+
+@dataclass(frozen=True, kw_only=True)
 class RewritePlan:
     """What a rewrite would write: plain data, so it can be made in one process and applied in another."""
 
     statistics: list[StatisticPlan]
     """The template sensor's, then each derived statistic's."""
-    backtest: BacktestResult
+    replayed_states: ReplayedStates | None
+    backtest: BacktestResult | None = None
+    """The replay it was made from; None in a plan read back from JSON."""
     to_now: bool
-    """Whether 5-minute rows and states are replaced past the last hour, up to the backtest's states_end."""
+    """Whether 5-minute rows and states are replaced past the last hour, up to the end of replayed_states."""
     template_sha256: str
     refusals: dict[str, list[str]]
     """Why applying would be refused, by statistic."""
@@ -244,7 +256,7 @@ def rewrite(
             plan, client, backup=backup, log_file=log_file, recorder=recorder, now=now, batch_size=batch_size
         )
     else:
-        writes = _preview(plan, client, recorder)
+        writes = preview_rewrite(plan, client, recorder)
     return RewriteResult(**vars(writes[0]), backtest=plan.backtest, derived=writes[1:])
 
 
@@ -259,6 +271,7 @@ def plan_rewrite(
     statistics_only: bool = False,
     derived: list[UtilityMeter | EnergyCost] | None = None,
     now: datetime | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> RewritePlan:
     """Replaces the period's rows with the replay's: hours it leaves blank end up empty.
 
@@ -267,7 +280,7 @@ def plan_rewrite(
     template sensor's new sum over the same period.
     A period_end of None runs to now: hourly rows to the last hour compiled, 5-minute rows and states to the last
     5 minutes compiled. Later 5-minute sums carry on from the replay's.
-    template is the YAML of the template file.
+    template is the YAML of the template file. on_progress is as for backtest.
     """
     from .backtest import SumStart, backtest
     from .template_sensor import load_template_sensor
@@ -300,6 +313,7 @@ def plan_rewrite(
         reader, template, period_start, period_end,
         settings=settings, sensor=sensor, statistics_only=statistics_only,
         sum_start=SumStart(before.get("state"), before.get("sum") or 0.0), states_until=states_until,
+        on_progress=on_progress,
     )
     fields = SUM_FIELDS if template_sensor.has_sum else MEASUREMENT_FIELDS
     target = _plan(
@@ -322,7 +336,11 @@ def plan_rewrite(
             target.statistic_id,
         ))
     return RewritePlan(
-        statistics=plans, backtest=result, to_now=states_until is not None,
+        statistics=plans, backtest=result,
+        replayed_states=ReplayedStates(
+            timeline=result.timeline, five_minute_rows=result.five_minute_rows, end=result.states_end
+        ) if result.timeline else None,
+        to_now=states_until is not None,
         template_sha256=hashlib.sha256(template.encode()).hexdigest(), refusals=refusals,
     )
 
@@ -332,12 +350,12 @@ def apply_rewrite(
     client: HomeAssistantClient,
     *,
     backup: TextIO,
-    log_file: Path,
-    recorder: Path | None = None,
+    log_file: Path | PendingLog,
+    recorder: Path | RecorderDatabase | None = None,
     now: datetime | None = None,
     batch_size: int = BATCH_SIZE,
 ) -> list[StatisticWrite]:
-    """Writes the plan through Home Assistant's API, and the recorder's database if given.
+    """Writes the plan through client, and the recorder's database if given.
 
     Refuses before anything is written, for any statistic of the plan.
     """
@@ -346,7 +364,7 @@ def apply_rewrite(
     for refusals in _refusals(plan, client).values():
         raise RewriteError(" ".join(refusals))
     recorder_write = _recorder_write(plan, recorder)
-    if plan.to_now:
+    if plan.to_now and not client.recorder_waits:
         # The replay may have taken minutes: the hour must not be compiled while the writes are made
         _require_hour_left(plan.target.period_end, now or datetime.now(timezone.utc))
     return [
@@ -358,7 +376,9 @@ def apply_rewrite(
     ]
 
 
-def _preview(plan: RewritePlan, client: HomeAssistantClient, recorder: Path | None) -> list[StatisticWrite]:
+def preview_rewrite(
+    plan: RewritePlan, client: HomeAssistantClient, recorder: Path | RecorderDatabase | None = None
+) -> list[StatisticWrite]:
     """What apply_rewrite would write or refuse."""
     refusals = _refusals(plan, client)
     recorder_write = _recorder_write(plan, recorder)
@@ -382,12 +402,12 @@ def _refusals(plan: RewritePlan, client: HomeAssistantClient) -> dict[str, list[
     return refusals
 
 
-def _recorder_write(plan: RewritePlan, recorder: Path | None) -> _RecorderWrite | None:
-    if recorder is None or not plan.backtest.timeline:
+def _recorder_write(plan: RewritePlan, recorder: Path | RecorderDatabase | None) -> _RecorderWrite | None:
+    if recorder is None or plan.replayed_states is None:
         return None
-    database = RecorderDatabase(recorder)
+    database = open_database(recorder)
     fields = SUM_FIELDS if plan.target.has_sum else MEASUREMENT_FIELDS
-    return _RecorderWrite(database, _replay_snapshot(database, plan.target.statistic_id, plan.backtest, fields))
+    return _RecorderWrite(database, _replay_snapshot(database, plan.target.statistic_id, plan.replayed_states, fields))
 
 
 def _require_hour_left(hour: datetime, now: datetime):
@@ -400,24 +420,24 @@ def _require_hour_left(hour: datetime, now: datetime):
 
 
 def _replay_snapshot(
-    database: RecorderDatabase, statistic_id: str, result: BacktestResult, fields: tuple[str, ...]
+    database: RecorderDatabase, statistic_id: str, replayed: ReplayedStates, fields: tuple[str, ...]
 ) -> Snapshot:
     """The replay's 5-minute rows, and a state at each change of its value, for the hours replayed from states.
 
     States take the attributes of the entity's latest state, and are unavailable where the replay has no number. An
     entity the recorder has never recorded a state for gets none.
     """
-    start, end = result.timeline[0][0], result.states_end
+    start, end = replayed.timeline[0][0], replayed.end
     metadata_id = database.statistic_metadata_id(statistic_id)
     rows = [
         new_five_minute_row(metadata_id, at, {name: row[name] for name in fields})
-        for at, row in sorted(result.five_minute_rows.items())
+        for at, row in sorted(replayed.five_minute_rows.items())
     ]
     states = []
     if like := database.latest_state(statistic_id):
         before = database.last_state_before(statistic_id, start)
         previous = before["state"] if before else None
-        for at, value in result.timeline:
+        for at, value in replayed.timeline:
             text = "unavailable" if value is None else repr(value)
             if text != previous:
                 states.append(new_state(like, text, at))
@@ -544,7 +564,7 @@ def _write(
     client: HomeAssistantClient,
     plan: StatisticPlan,
     backup_stream: TextIO,
-    log_file: Path,
+    log_file: Path | PendingLog,
     template_sha256: str,
     batch_size: int,
     changes: _RecorderWrite | None = None,
@@ -561,7 +581,7 @@ def _write(
         ).to_json()
     write_backup(backup, backup_stream)
     backup_key = backup_id(backup)
-    metadata = _spook_metadata(backup)
+    client.require_importable(backup["metadata"])
     rows = [{"start": hour.isoformat()} | row for hour, row in sorted(plan.rows.items())]
     log_entry = {
         "time": datetime.now(timezone.utc).isoformat(),
@@ -581,7 +601,7 @@ def _write(
         log_entry["sum_adjustment"] = {
             "start_time": plan.shift_start.isoformat(), "adjustment": plan.sum_adjustment
         }
-    _append(log_file, log_entry)
+    append_to_log(log_file, log_entry)
     if plan.sum_adjustment:
         _shift_sums(
             client, log_file, backup_key, plan.statistic_id, plan.shift_start, plan.sum_adjustment,
@@ -589,18 +609,17 @@ def _write(
         )
     client.clear_statistics(plan.statistic_id, plan.period_start, plan.period_end)
     for batch_start in range(0, len(rows), batch_size):
-        batch = rows[batch_start:batch_start + batch_size]
-        client.import_statistics(metadata, [_spook_row(row) for row in batch])
+        client.import_statistics(backup["metadata"], rows[batch_start:batch_start + batch_size])
     recorder_seconds = None
     if changes:
         changes.database.wait_until_cleared(plan.statistic_id, plan.period_start, plan.period_end)
-        recorder_seconds = changes.database.replace(changes.snapshot)
+        recorder_seconds = changes.database.replace(changes.snapshot, hours_from=plan.period_end)
     return _statistic_write(plan, backup_key, [], changes, recorder_seconds)
 
 
 def _shift_sums(
     client: HomeAssistantClient,
-    log_file: Path,
+    log_file: Path | PendingLog,
     backup_key: str,
     statistic_id: str,
     start: datetime,
@@ -610,25 +629,25 @@ def _shift_sums(
     """Logged before and after, so undo knows whether it was made, or that it can't tell."""
     shift = {"statistic_id": statistic_id, "backup": backup_key, "start_time": start.isoformat(),
              "adjustment": adjustment}
-    _append(log_file, {"time": datetime.now(timezone.utc).isoformat(), "action": "sum_adjusting"} | shift)
+    append_to_log(log_file, {"time": datetime.now(timezone.utc).isoformat(), "action": "sum_adjusting"} | shift)
     try:
         client.adjust_sum_statistics(statistic_id, start, adjustment, unit)
     except HomeAssistantError:
-        _append(log_file, {"time": datetime.now(timezone.utc).isoformat(), "action": "sum_adjust_failed"} | shift)
+        append_to_log(log_file, {"time": datetime.now(timezone.utc).isoformat(), "action": "sum_adjust_failed"} | shift)
         raise
-    _append(log_file, {"time": datetime.now(timezone.utc).isoformat(), "action": "sum_adjusted"} | shift)
-
-
-def _append(log_file: Path, entry: dict):
-    with Path(log_file).open("a") as file:
-        file.write(json.dumps(entry) + "\n")
+    append_to_log(log_file, {"time": datetime.now(timezone.utc).isoformat(), "action": "sum_adjusted"} | shift)
 
 
 class UndoError(RewriteError):
     pass
 
 
-def undo(client: HomeAssistantClient, backup: dict, log_file: Path, recorder: Path | None = None) -> dict:
+def undo(
+    client: HomeAssistantClient,
+    backup: dict,
+    log_file: Path | PendingLog,
+    recorder: Path | RecorderDatabase | None = None,
+) -> dict:
     """Undoes the rewrite or remap that made backup: shifts back the sums it shifted, then restores the backup.
 
     A run that wrote the recorder's database needs it to put back its 5-minute rows and states. It can be repeated to
@@ -659,7 +678,7 @@ def undo(client: HomeAssistantClient, backup: dict, log_file: Path, recorder: Pa
         "period_end": backup["period_end"],
         "restored_row_count": len(backup["rows"]),
     }
-    _append(log_file, log_entry)
+    append_to_log(log_file, log_entry)
     if shifted := sum(shift["adjustment"] for shift in shifts_made):
         _shift_sums(
             client, log_file, backup_key, statistic_id, datetime.fromisoformat(shifts_made[0]["start_time"]),
@@ -668,7 +687,7 @@ def undo(client: HomeAssistantClient, backup: dict, log_file: Path, recorder: Pa
     if rewrite_entry["action"] == "remap":
         # A remap keeps the backup's hours, so importing it puts them back without clearing the 5-minute rows
         if backup["rows"]:
-            client.import_statistics(_spook_metadata(backup), [_spook_row(row) for row in backup["rows"]])
+            client.import_statistics(backup["metadata"], backup["rows"])
         if snapshot is not None:
             restore_snapshot(recorder, snapshot)
     else:
@@ -683,20 +702,21 @@ def _backup_key(entry: dict) -> str:
     return entry.get("backup") or entry["backup_file"]
 
 
-def _rewrite_entry(log_file: Path, backup: dict) -> tuple[dict, list[dict]]:
+def _rewrite_entry(log_file: Path | PendingLog, backup: dict) -> tuple[dict, list[dict]]:
     """The rewrite that made backup, and the sum shifts made for it, by it and by any undo of it.
 
     Refuses if a later rewrite of the statistic still stands, as undoing this one first would undo some of that one
     too, or if a shift was started but the log doesn't say whether it was made.
     """
-    entries = [json.loads(line) for line in Path(log_file).read_text().splitlines()]
+    entries = read_log(log_file)
+    log_name = log_file.path if isinstance(log_file, PendingLog) else log_file
     for index, entry in enumerate(entries):
         if entry["action"] in ("rewrite", "remap") and (
             _backup_key(entry) == backup_id(backup) or Path(_backup_key(entry)).name == legacy_backup_name(backup)
         ):
             break
     else:
-        raise UndoError(f"{log_file} has no rewrite or remap backed up as {backup_id(backup)}")
+        raise UndoError(f"{log_name} has no rewrite or remap backed up as {backup_id(backup)}")
     backup_key = _backup_key(entry)
     later = entries[index + 1:]
     undone = {_backup_key(later_entry) for later_entry in later if later_entry["action"] == "undo"}
@@ -718,7 +738,7 @@ def _rewrite_entry(log_file: Path, backup: dict) -> tuple[dict, list[dict]]:
     finished = sum(shift["action"] in ("sum_adjusted", "sum_adjust_failed") for shift in shift_entries)
     if started != finished:
         raise UndoError(
-            f"{log_file} has a sum_adjusting entry for {backup_key} with no sum_adjusted or sum_adjust_failed "
+            f"{log_name} has a sum_adjusting entry for {backup_key} with no sum_adjusted or sum_adjust_failed "
             f"after it, so whether {entry['statistic_id']}'s later sums were shifted is unknown: compare them with "
             "the backup, and log the outcome before undoing"
         )

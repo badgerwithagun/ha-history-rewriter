@@ -221,6 +221,35 @@ def test_a_run_to_now_shifts_later_5_minute_sums_to_carry_on_from_the_replay(hom
     }
 
 
+def test_undoing_a_run_to_now_puts_back_the_hours_compiled_since(home_assistant, tmp_path):
+    energy_from_nine(home_assistant, 1000.0, 1500.0)
+    kilowatt_hours_from_eight(home_assistant)
+    home_assistant.add_history("sensor.energy_wh", [
+        ("2026-11-27T08:50:00+00:00", "900"), ("2026-11-27T10:10:00+00:00", "1500"),
+    ])
+    path = make_recorder(tmp_path / "home-assistant_v2.db", [("sensor.energy_kwh", at(8, 30), "0.5")], [
+        ("sensor.energy_kwh", at(11, 5), None, None, None, 1.6, 11.0),
+        ("sensor.energy_kwh", at(11, 10), None, None, None, 1.7, 11.1),
+    ])
+    clear_like_home_assistant(home_assistant, path)
+    result = run_rewrite(
+        home_assistant, tmp_path, KILOWATT_HOURS_TEMPLATE, utc(2026, 11, 27, 9), None,
+        write=True, recorder=path, now=utc(2026, 11, 27, 11, 12),
+    )
+    _, new_sum = rows_of(path, 1, "state", "sum")[at(11, 10)]
+    database = sqlite3.connect(path)
+    database.executemany(
+        "insert into statistics (metadata_id, start_ts, state, sum) values (1, ?, ?, ?)",
+        [(at(11), 1.7, new_sum), (at(12), 1.9, new_sum + 0.2)],
+    )
+    database.commit()
+
+    run_undo(home_assistant, tmp_path, result.backup_id, path)
+
+    sums = [total for [total] in database.execute("select sum from statistics order by start_ts")]
+    assert sums == [pytest.approx(11.1), pytest.approx(11.3)]
+
+
 def test_a_run_to_now_needs_the_recorder_and_time_left_in_the_hour(home_assistant, tmp_path, millimetres):
     with pytest.raises(RewriteError, match="recorder's database"):
         run_rewrite(home_assistant, tmp_path, MILLIMETRES_TEMPLATE, utc(2026, 11, 27, 9), None,

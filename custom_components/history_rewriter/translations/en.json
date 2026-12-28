@@ -41,6 +41,99 @@
           "description": "Replay hourly statistics even where the inputs' recorded states are kept."
         }
       }
+    },
+    "rewrite": {
+      "name": "Rewrite",
+      "description": "Replaces a template sensor's history with its replay, after backing it up. Changes nothing unless Write is on.",
+      "fields": {
+        "entity_id": {
+          "name": "Sensor",
+          "description": "The template sensor to replay, as it is defined now unless a template is given."
+        },
+        "start": {
+          "name": "Start",
+          "description": "Where the period starts, on the hour. By default, the first hour the sensor has statistics for."
+        },
+        "end": {
+          "name": "End",
+          "description": "Where the period ends, on the hour. By default, now, with recent states and 5-minute statistics replaced too."
+        },
+        "template": {
+          "name": "Template",
+          "description": "A changed definition to replay in place of the sensor's own, as YAML under template: in configuration.yaml. Put {raw_start} before it and {raw_end} after it, or Home Assistant renders its templates first."
+        },
+        "settings": {
+          "name": "Settings",
+          "description": "Entities to hold at a state, as a mapping of entity ID to state, or a list of them with optional from and until."
+        },
+        "statistics_only": {
+          "name": "Statistics only",
+          "description": "Replay hourly statistics even where the inputs' recorded states are kept."
+        },
+        "utility_meters": {
+          "name": "Utility meters",
+          "description": "Utility meters of the sensor to rewrite too, as a mapping of statistic ID to cycle: hourly, daily, weekly, monthly, quarterly, yearly, or empty for a meter that never resets."
+        },
+        "energy_costs": {
+          "name": "Energy costs",
+          "description": "Cost sums of the sensor in the Energy dashboard to rewrite too, as a mapping of statistic ID to a price per unit or a price sensor."
+        },
+        "write": {
+          "name": "Write",
+          "description": "Back up, then write. Without it, only the counts and the chart are given."
+        }
+      }
+    },
+    "undo": {
+      "name": "Undo",
+      "description": "Puts back what a rewrite replaced.",
+      "fields": {
+        "backup": {
+          "name": "Backup",
+          "description": "The backup's name, as the rewrite gave it."
+        }
+      }
+    },
+    "export": {
+      "name": "Export",
+      "description": "Saves a statistic's history as a backup, with its recorded states and 5-minute statistics.",
+      "fields": {
+        "statistic_id": {
+          "name": "Statistic",
+          "description": "The statistic to save."
+        },
+        "start": {
+          "name": "Start",
+          "description": "Where the period starts, on the hour. By default, the first hour there are statistics for."
+        },
+        "end": {
+          "name": "End",
+          "description": "Where the period ends, on the hour. By default, the start of this hour."
+        }
+      }
+    },
+    "restore": {
+      "name": "Restore",
+      "description": "Replaces a backup's period with what the backup holds, after saving what is there now as another backup.",
+      "fields": {
+        "backup": {
+          "name": "Backup",
+          "description": "The backup's name, as an export or a rewrite gave it."
+        }
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "History Rewriter",
+        "data": {
+          "folder": "Folder for backups and the log"
+        },
+        "data_description": {
+          "folder": "In Home Assistant's config folder, unless it starts with /. The command line's backups can be undone if they are here, with its log named rewrites.jsonl."
+        }
+      }
     }
   }
 }

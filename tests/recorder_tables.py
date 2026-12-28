@@ -26,6 +26,13 @@ SCHEMA = """
     );
     create unique index ix_statistics_short_term_statistic_id_start_ts
         on statistics_short_term (metadata_id, start_ts);
+    create table statistics (
+        id integer not null, created datetime, start datetime, mean float, min float, max float,
+        last_reset datetime, state float, sum float, metadata_id integer, created_ts float, start_ts float,
+        last_reset_ts float, mean_weight float, primary key (id),
+        foreign key(metadata_id) references statistics_meta (id) on delete cascade
+    );
+    create unique index ix_statistics_statistic_id_start_ts on statistics (metadata_id, start_ts);
 """
 
 

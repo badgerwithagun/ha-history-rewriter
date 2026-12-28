@@ -1,0 +1,189 @@
+"""Runs that write in one transaction, with a folder that holds their backups and log.
+
+The files are the command line's: either can undo the other's runs.
+"""
+
+import logging
+import os
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .backup import PendingLog, append_to_log, export_statistic, read_backups, read_log, restore, write_backup
+from .reader import UnknownStatisticError, first_hour
+from .rewrite import COMPILED_AFTER, RewriteError, RewritePlan, StatisticWrite, apply_rewrite, preview_rewrite, undo
+from .transaction import RecorderTransaction
+
+_LOGGER = logging.getLogger(__name__)
+LOG_NAME = "rewrites.jsonl"
+NAMES_SHOWN = 5
+
+
+class RunFolder:
+    """written_metadata_ids gathers the recorder's IDs of the statistics its runs have written."""
+
+    def __init__(self, path: Path, database: Path, ha_version: str):
+        self._path = path
+        self._database = database
+        self._ha_version = ha_version
+        self.written_metadata_ids: set[int] = set()
+
+    def preview(self, plan: RewritePlan) -> list[StatisticWrite]:
+        recorder = self._recorder()
+        try:
+            return preview_rewrite(plan, recorder, recorder)
+        finally:
+            recorder.connection.close()
+
+    def rewrite(self, plan: RewritePlan) -> tuple[str, list[StatisticWrite]]:
+        """Returns the backup's name too."""
+        with self._new_backup(plan.target.statistic_id) as (name, stream):
+            with self._run("rewrite", name) as (recorder, log):
+                writes = apply_rewrite(plan, recorder, backup=stream, log_file=log, recorder=recorder)
+                os.fsync(stream.fileno())
+        return name, writes
+
+    def undo(self, name: str) -> list[dict]:
+        """Returns the backups it put back."""
+        backups = self._backups(name)
+        if not self._log.is_file():
+            raise RewriteError(f"There is no log at {self._log}, which undo needs")
+        with self._run("undo", name) as (recorder, log):
+            for backup in backups:
+                undo(recorder, backup, log, recorder)
+        return backups
+
+    def export(self, statistic_id: str, start: datetime | None = None, end: datetime | None = None) -> tuple[str, dict]:
+        """Returns the backup and its name. By default, all of the statistic's history, to the last hour compiled."""
+        recorder = self._recorder()
+        try:
+            recorder.connection.execute("begin")
+            recorder.get_statistics_metadata(statistic_id)
+            end = end or (datetime.now(timezone.utc) - COMPILED_AFTER).replace(minute=0, second=0, microsecond=0)
+            if (start := start or first_hour(recorder, statistic_id, end)) is None:
+                raise UnknownStatisticError(f"{statistic_id} has no statistics before {end.isoformat()}: give a start")
+            for name, at in (("start", start), ("end", end)):
+                if at != at.replace(minute=0, second=0, microsecond=0):
+                    raise RewriteError(f"The period's {name} must be on the hour, as statistics are hourly, not {at}")
+            if start >= end:
+                raise RewriteError(f"The period's start, {start.isoformat()}, must be before its end, {end.isoformat()}")
+            backup = export_statistic(recorder, statistic_id, start, end, recorder)
+        finally:
+            recorder.connection.close()
+        with self._new_backup(statistic_id) as (name, stream):
+            write_backup(backup, stream)
+        return name, backup
+
+    def restore(self, name: str) -> tuple[str, list[dict]]:
+        """Returns the name of a new backup of what it replaced, and the backups it put back."""
+        backups = self._backups(name)
+        with self._new_backup(backups[0]["statistic_id"]) as (replaced, stream):
+            with self._run("restore", name) as (recorder, log):
+                for backup in backups:
+                    start, end = (datetime.fromisoformat(backup[time]) for time in ("period_start", "period_end"))
+                    if not _holds_own_states(backup, recorder):
+                        # Moved from another sensor: the states and 5-minute rows are still that one's
+                        backup.pop("recorder", None)
+                    write_backup(export_statistic(recorder, backup["statistic_id"], start, end, recorder), stream)
+                    restore(recorder, backup, log, recorder if "recorder" in backup else None)
+                os.fsync(stream.fileno())
+        return replaced, backups
+
+    @property
+    def _log(self) -> Path:
+        return self._path / LOG_NAME
+
+    def _recorder(self) -> RecorderTransaction:
+        return RecorderTransaction(self._database, self._ha_version)
+
+    @contextmanager
+    def _run(self, kind: str, backup_name: str):
+        """Its log entries are added once its transaction is committed.
+
+        The entry before the commit holds them too: if Home Assistant dies around the commit, the next run adds them,
+        or not, by whether the history changed.
+        """
+        self._path.mkdir(parents=True, exist_ok=True)
+        log = PendingLog(self._log)
+        about_to_commit = False
+        try:
+            with self._recorder() as recorder:
+                self._finish_log(recorder)
+                yield recorder, log
+                with self._log.open("a") as file:
+                    append_to_log(self._log, _entry("committing", run=kind, file=backup_name, entries=log.entries))
+                    about_to_commit = True
+                    os.fsync(file.fileno())
+        except BaseException:
+            if about_to_commit:
+                append_to_log(self._log, _entry("rolled_back", run=kind, file=backup_name))
+            raise
+        self.written_metadata_ids |= recorder.written_metadata_ids
+        try:
+            append_to_log(self._log, *log.entries)
+        except OSError:
+            _LOGGER.warning("Couldn't add this run to %s: the next run will", self._log, exc_info=True)
+
+    def _finish_log(self, recorder: RecorderTransaction):
+        if not self._log.is_file() or not (entries := read_log(self._log)):
+            return
+        last = entries[-1]
+        if last["action"] != "committing":
+            return
+        try:
+            backups = self._backups(last["file"])
+        except RewriteError:
+            append_to_log(self._log, _entry("outcome_unknown", run=last["run"], file=last["file"]))
+            return
+        holds_backups = all(_hourly_rows(recorder, backup) == backup["rows"] for backup in backups)
+        if holds_backups == (last["run"] != "rewrite"):
+            append_to_log(self._log, *last["entries"])
+        else:
+            append_to_log(self._log, _entry("rolled_back", run=last["run"], file=last["file"]))
+
+    @contextmanager
+    def _new_backup(self, statistic_id: str):
+        """Removed if the run fails, as nothing was written."""
+        self._path.mkdir(parents=True, exist_ok=True)
+        path = self._path / f"{statistic_id}_{datetime.now(timezone.utc):%Y%m%dT%H%M%S%f}Z.jsonl"
+        with path.open("x") as stream:
+            try:
+                yield path.name, stream
+            except BaseException:
+                path.unlink()
+                raise
+
+    def _backups(self, name: str) -> list[dict]:
+        path = self._path / name
+        if Path(name).name != name or name == LOG_NAME or not path.is_file():
+            files = sorted(self._path.glob("*.json*"), key=lambda file: file.stat().st_mtime, reverse=True)
+            names = [file.name for file in files if file.name != LOG_NAME][:NAMES_SHOWN]
+            raise RewriteError(
+                f"There is no backup {name} in {self._path}"
+                + (f". The newest are {', '.join(names)}" if names else ", which has none")
+            )
+        if not (backups := read_backups(path.read_text())):
+            raise RewriteError(f"{path} holds no backups")
+        return backups
+
+
+def _entry(action: str, **fields) -> dict:
+    return {"time": datetime.now(timezone.utc).isoformat(), "action": action} | fields
+
+
+def _hourly_rows(recorder: RecorderTransaction, backup: dict) -> list[dict]:
+    start, end = (datetime.fromisoformat(backup[time]) for time in ("period_start", "period_end"))
+    return export_statistic(recorder, backup["statistic_id"], start, end)["rows"]
+
+
+def _holds_own_states(backup: dict, recorder: RecorderTransaction) -> bool:
+    saved = backup.get("recorder")
+    if saved is None:
+        return False
+    statistic_id = backup["statistic_id"]
+    state = recorder.latest_state(statistic_id)
+    return (
+        saved["statistic_id"] == statistic_id
+        and all(row["metadata_id"] == recorder.statistic_metadata_id(statistic_id) for row in saved["five_minute_rows"])
+        and all(state and saved_state["metadata_id"] == state["metadata_id"] for saved_state in saved["states"])
+    )

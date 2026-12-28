@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
 from .reader import HistoryReader
-from .recorder import RecorderDatabase, RecorderError, restore_snapshot
+from .recorder import RecorderDatabase, RecorderError, open_database, restore_snapshot
 
 if TYPE_CHECKING:
     from .client import HomeAssistantClient
@@ -43,7 +44,7 @@ def export_statistic(
     statistic_id: str,
     period_start: datetime,
     period_end: datetime,
-    recorder: Path | None = None,
+    recorder: Path | RecorderDatabase | None = None,
 ) -> dict:
     """The statistic's hourly rows, as a backup.
 
@@ -68,8 +69,29 @@ def export_statistic(
         "rows": rows,
     }
     if recorder is not None:
-        backup["recorder"] = RecorderDatabase(recorder).snapshot(statistic_id, period_start, period_end).to_json()
+        backup["recorder"] = open_database(recorder).snapshot(statistic_id, period_start, period_end).to_json()
     return backup
+
+
+@dataclass
+class PendingLog:
+    """Entries for the log at path, held back until what they record has been committed."""
+
+    path: Path
+    entries: list[dict] = field(default_factory=list)
+
+
+def append_to_log(log_file: Path | PendingLog, *entries: dict):
+    if isinstance(log_file, PendingLog):
+        log_file.entries.extend(entries)
+        return
+    with Path(log_file).open("a") as file:
+        file.write("".join(json.dumps(entry) + "\n" for entry in entries))
+
+
+def read_log(log_file: Path | PendingLog) -> list[dict]:
+    path = log_file.path if isinstance(log_file, PendingLog) else Path(log_file)
+    return [json.loads(line) for line in path.read_text().splitlines()]
 
 
 def write_backup(backup: dict, stream: TextIO):
@@ -111,7 +133,12 @@ def read_statistic(
     return ha_metadata, [_row_for_import(row) for row in rows]
 
 
-def restore(client: HomeAssistantClient, backup: dict, log_file: Path | None = None, recorder: Path | None = None) -> dict:
+def restore(
+    client: HomeAssistantClient,
+    backup: dict,
+    log_file: Path | PendingLog | None = None,
+    recorder: Path | RecorderDatabase | None = None,
+) -> dict:
     """Replaces the backup's period with its rows, so hours it had no row for end up empty.
 
     With the recorder's database, the period's 5-minute rows and recorded states are put back from the backup too.
@@ -131,11 +158,10 @@ def restore(client: HomeAssistantClient, backup: dict, log_file: Path | None = N
         "row_count": len(backup["rows"]),
         "backup": backup_id(backup),
     }
-    if backup["metadata"]["name"] is None:
+    if backup["metadata"]["name"] is None and client.names_unnamed_statistics:
         log_entry["name_changed"] = {"from": None, "to": backup["statistic_id"]}
     if log_file is not None:
-        with Path(log_file).open("a") as file:
-            file.write(json.dumps(log_entry) + "\n")
+        append_to_log(log_file, log_entry)
     return log_entry
 
 
@@ -143,37 +169,22 @@ def replace_period(client: HomeAssistantClient, backup: dict):
     """Clears the backup's period, hourly and 5-minute rows, then imports its rows."""
     statistic_id = backup["statistic_id"]
     require_range_clear(client, statistic_id)
-    metadata = _spook_metadata(backup)
+    client.require_importable(backup["metadata"])
     start = datetime.fromisoformat(backup["period_start"])
     first_hour = start.replace(minute=0, second=0, microsecond=0)
     if first_hour != start:
         first_hour += timedelta(hours=1)
     client.clear_statistics(statistic_id, first_hour, datetime.fromisoformat(backup["period_end"]))
     if backup["rows"]:
-        client.import_statistics(metadata, [_spook_row(row) for row in backup["rows"]])
-
-
-def _spook_metadata(backup: dict) -> dict:
-    """Spook takes has_mean, not mean_type, and imports has_mean as an arithmetic mean."""
-    metadata = dict(backup["metadata"])
-    mean_type = metadata.pop("mean_type")
-    if mean_type == CIRCULAR_MEAN:
-        raise UnsupportedStatisticError(
-            f"{backup['statistic_id']} has a circular mean, which Spook would import as arithmetic"
-        )
-    return metadata | {"has_mean": mean_type != 0}
-
-
-def _spook_row(row: dict) -> dict:
-    """Spook rejects null for every field except last_reset; leaving them out means the same."""
-    return {field: value for field, value in row.items() if value is not None}
+        client.import_statistics(backup["metadata"], backup["rows"])
 
 
 def _row_for_import(row: dict) -> dict:
     return (
         {"start": _from_milliseconds(row["start"])}
-        | {field: row.get(field) for field in ROW_FIELDS}
+        | {name: row.get(name) for name in ROW_FIELDS}
         | {"last_reset": _from_milliseconds(row["last_reset"]) if row.get("last_reset") is not None else None}
+        | ({"mean_weight": row["mean_weight"]} if row.get("mean_weight") is not None else {})
     )
 
 

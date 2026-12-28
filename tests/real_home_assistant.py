@@ -74,6 +74,16 @@ class RealHomeAssistant:
         return auth.async_create_access_token(refresh_token)
 
     def add_statistic(self, statistic_id: str, unit: str, means: dict[datetime, float]):
+        self._import(statistic_id, unit, 1, [
+            {"start": hour, "mean": mean, "min": mean, "max": mean} for hour, mean in means.items()
+        ])
+
+    def add_total(self, statistic_id: str, unit: str, sums: dict[datetime, float]):
+        self._import(statistic_id, unit, 0, [
+            {"start": hour, "state": total, "sum": total} for hour, total in sums.items()
+        ])
+
+    def _import(self, statistic_id: str, unit: str, mean_type: int, rows: list[dict]):
         from homeassistant.components.recorder import get_instance
         from homeassistant.components.recorder.statistics import async_import_statistics
 
@@ -81,8 +91,8 @@ class RealHomeAssistant:
             async_import_statistics(
                 self.hass,
                 {"statistic_id": statistic_id, "source": "recorder", "name": None, "unit_of_measurement": unit,
-                 "unit_class": None, "mean_type": 1, "has_sum": False},
-                [{"start": hour, "mean": mean, "min": mean, "max": mean} for hour, mean in means.items()],
+                 "unit_class": None, "mean_type": mean_type, "has_sum": mean_type == 0},
+                rows,
             )
             await get_instance(self.hass).async_block_till_done()
 
@@ -90,12 +100,16 @@ class RealHomeAssistant:
 
     def record_states(self, entity_id: str, states: dict[datetime, str]):
         from homeassistant.components.recorder import get_instance
+        from homeassistant.components.recorder.tasks import SynchronizeTask
 
         async def record():
             for at, state in states.items():
                 self.hass.states.async_set(entity_id, state, timestamp=at.timestamp())
             await self.hass.async_block_till_done()
-            await get_instance(self.hass).async_block_till_done()
+            # The recorder's async_block_till_done doesn't wait for an event it has taken off its queue
+            committed = self._loop.create_future()
+            get_instance(self.hass).queue_task(SynchronizeTask(committed))
+            await committed
 
         self.run(record())
 
@@ -113,14 +127,14 @@ class RealHomeAssistant:
         except urllib.error.HTTPError as error:
             return error.code, error.read().decode()
 
-    def run_action(self, data: dict, token: str | None = None) -> dict:
-        """The reply to history_rewriter.backtest run as Developer tools runs it: as a script of one action."""
+    def run_action(self, data: dict, token: str | None = None, action: str = "backtest") -> dict:
+        """The reply to one of history_rewriter's actions run as Developer tools runs it: as a script of one action."""
         with connect(self.websocket_url, max_size=None, proxy=None) as connection:
             connection.recv()
             connection.send(json.dumps({"type": "auth", "access_token": token or self.admin_token}))
             assert json.loads(connection.recv())["type"] == "auth_ok"
             connection.send(json.dumps({"id": 1, "type": "execute_script", "sequence": [
-                {"action": "history_rewriter.backtest", "data": data, "response_variable": "service_result"},
+                {"action": f"history_rewriter.{action}", "data": data, "response_variable": "service_result"},
                 {"stop": "done", "response_variable": "service_result"},
             ]}))
             return json.loads(connection.recv())

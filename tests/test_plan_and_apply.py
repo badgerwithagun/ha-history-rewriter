@@ -1,5 +1,6 @@
 """Planning with only a reader, and applying the plan elsewhere: what the Home Assistant integration builds on."""
 
+import dataclasses
 import pickle
 import subprocess
 import sys
@@ -7,6 +8,7 @@ import sys
 import pytest
 
 from ha_history_rewriter import HomeAssistantClient
+from ha_history_rewriter.plan_json import plan_from_json, plan_to_json
 from ha_history_rewriter.recorder import RecorderDatabase
 from ha_history_rewriter.remap import RemapError, apply_remap, plan_remap
 from ha_history_rewriter.rewrite import RewriteError, apply_rewrite, plan_rewrite
@@ -57,7 +59,9 @@ def test_a_rewrite_planned_by_a_reader_is_applied_after_being_sent(home_assistan
     )
     assert stored_means(home_assistant, "sensor.distance_millimetres") == {9: 1.0, 10: 1.0}
 
-    apply_rewrite(sent(plan), client, recorder=millimetres, **files)
+    received = plan_from_json(plan_to_json(plan))
+    assert received == dataclasses.replace(plan, backtest=None)
+    apply_rewrite(received, client, recorder=millimetres, **files)
 
     assert stored_means(home_assistant, "sensor.distance_millimetres") == {
         hour.hour: row["mean"] for hour, row in plan.target.rows.items()

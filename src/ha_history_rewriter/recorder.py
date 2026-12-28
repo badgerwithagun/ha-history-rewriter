@@ -7,12 +7,14 @@ commits wait for it, and can fail if it is held for long: each write is one shor
 
 import sqlite3
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
 CLEAR_TIMEOUT = 60
 """Seconds to wait for the recorder to carry out a clear Home Assistant has queued."""
+HOUR = 3600
 FIVE_MINUTES = 300
 COMPILE_DELAY = 10
 """Seconds after a 5-minute period ends that the recorder compiles it, as created_ts records."""
@@ -52,10 +54,10 @@ class Snapshot:
 
 
 class RecorderDatabase:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, timeout: float = 60):
         if not Path(path).is_file():
             raise RecorderError(f"No recorder database at {path}")
-        self.connection = sqlite3.connect(path, timeout=60)
+        self.connection = sqlite3.connect(path, timeout=timeout)
         self.connection.row_factory = sqlite3.Row
 
     def five_minute_rows(self, statistic_id: str, start: datetime, end: datetime) -> list[dict]:
@@ -115,29 +117,25 @@ class RecorderDatabase:
     def update(self, states: list[dict], five_minute_rows: list[dict]) -> float:
         """Puts each state and row back whole under its id, in one transaction; returns its seconds."""
         started = time.monotonic()
-        try:
-            self.connection.execute("begin immediate")
+        with self._transaction():
             _put(self.connection, "statistics_short_term", five_minute_rows)
             _put(self.connection, "states", states)
-            self.connection.commit()
-        except BaseException:
-            self.connection.rollback()
-            raise
         return time.monotonic() - started
 
-    def replace(self, snapshot: Snapshot) -> float:
+    def replace(self, snapshot: Snapshot, hours_from: datetime | None = None) -> float:
         """Makes the snapshot's period hold exactly its rows and states, in one transaction; returns its seconds.
 
         Rows and states with an id are put back whole under it; those without get a new one. 5-minute rows after the
         period, such as the recorder compiled while a run to now was replaying, carry on from its last sum.
         The entity's latest state keeps its id: see _keeping_latest_id.
+        Any hours the recorder has compiled from hours_from on are brought in line with their 5-minute rows.
         """
         started = time.monotonic()
-        try:
-            self.connection.execute("begin immediate")
+        with self._transaction():
             current = self.snapshot(snapshot.statistic_id, snapshot.start, snapshot.end)
             states = self._keeping_latest_id(snapshot, current)
             state_ids = [(state["state_id"],) for state in current.states]
+            next_state = self._state_after(snapshot.statistic_id, snapshot.end)
             # A later state may point at one removed as the state before it
             self.connection.executemany("update states set old_state_id = null where old_state_id = ?", state_ids)
             self.connection.executemany("delete from states where state_id = ?", state_ids)
@@ -146,12 +144,70 @@ class RecorderDatabase:
             )
             _put(self.connection, "statistics_short_term", snapshot.five_minute_rows)
             _put(self.connection, "states", states)
-            _carry_sums_on(self.connection, current.five_minute_rows, snapshot.five_minute_rows, snapshot.end)
+            if next_state and (next_state["old_state_id"],) in state_ids:
+                self._link_to_state_before(next_state)
+            shift = _carry_sums_on(self.connection, current.five_minute_rows, snapshot.five_minute_rows, snapshot.end)
+            if hours_from is not None:
+                self._restate_hours(snapshot, hours_from, shift)
+        return time.monotonic() - started
+
+    @contextmanager
+    def _transaction(self):
+        try:
+            self.connection.execute("begin immediate")
+            yield
             self.connection.commit()
         except BaseException:
             self.connection.rollback()
             raise
-        return time.monotonic() - started
+
+    def _restate_hours(self, snapshot: Snapshot, hours_from: datetime, shift: float):
+        """shift is what the sums of the 5-minute rows after the snapshot have been shifted by."""
+        metadata_id = self.statistic_metadata_id(snapshot.statistic_id)
+        end = snapshot.end.timestamp()
+        overlapping = self.connection.execute(
+            "select id, start_ts from statistics where metadata_id = ? and start_ts >= ? and start_ts < ?",
+            (metadata_id, hours_from.timestamp(), end),
+        ).fetchall()
+        for hour_id, start in overlapping:
+            rows = self.connection.execute(
+                """select * from statistics_short_term where metadata_id = ? and start_ts >= ? and start_ts < ?
+                   order by start_ts""", (metadata_id, start, start + HOUR),
+            ).fetchall()
+            if rows and (rows[-1]["start_ts"] >= end or end >= start + HOUR):
+                self.connection.execute(
+                    """update statistics set (mean, min, max) =
+                           (select avg(mean), min(min), max(max) from statistics_short_term
+                            where metadata_id = ? and start_ts >= ? and start_ts < ?),
+                           state = ?, sum = ?, last_reset_ts = ?
+                       where id = ?""",
+                    (metadata_id, start, start + HOUR,
+                     rows[-1]["state"], rows[-1]["sum"], rows[-1]["last_reset_ts"], hour_id),
+                )
+            else:
+                # The rest of the hour's 5-minute rows have been purged
+                self.connection.execute("update statistics set sum = sum + ? where id = ?", (shift, hour_id))
+        self.connection.execute(
+            "update statistics set sum = sum + ? where metadata_id = ? and start_ts >= ?",
+            (shift, metadata_id, max(end, hours_from.timestamp())),
+        )
+
+    def _state_after(self, entity_id: str, at: datetime) -> dict | None:
+        row = self.connection.execute(
+            """select s.* from states s join states_meta m using (metadata_id)
+               where m.entity_id = ? and s.last_updated_ts >= ? order by s.last_updated_ts limit 1""",
+            (entity_id, at.timestamp()),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def _link_to_state_before(self, state: dict):
+        self.connection.execute(
+            """update states set old_state_id = (
+                   select state_id from states where metadata_id = :metadata_id and last_updated_ts < :last_updated_ts
+                   order by last_updated_ts desc limit 1
+               ) where state_id = :state_id""",
+            {name: state[name] for name in ("state_id", "metadata_id", "last_updated_ts")},
+        )
 
     def _keeping_latest_id(self, snapshot: Snapshot, current: Snapshot) -> list[dict]:
         """The snapshot's states, one of them under the id of the entity's latest state, if that is to be replaced.
@@ -175,18 +231,26 @@ class RecorderDatabase:
         return [latest | {"state": before["state"], "attributes_id": before["attributes_id"], "old_state_id": None}]
 
 
-def _carry_sums_on(connection: sqlite3.Connection, old_rows: list[dict], new_rows: list[dict], end: datetime):
-    """Shifts the sums of the rows from end on by the change in the last row's sum, so they carry on from it."""
+def _carry_sums_on(
+    connection: sqlite3.Connection, old_rows: list[dict], new_rows: list[dict], end: datetime
+) -> float:
+    """Shifts the sums of the rows from end on by the change in the last row's sum, so they carry on from it.
+
+    Returns the shift.
+    """
     new_sums = [row for row in new_rows if row.get("sum") is not None]
     if not new_sums:
-        return
+        return 0.0
     last = max(new_sums, key=lambda row: row["start_ts"])
     old = next((row for row in old_rows if row["start_ts"] == last["start_ts"] and row.get("sum") is not None), None)
-    if old is not None and last["sum"] != old["sum"]:
-        connection.execute(
-            "update statistics_short_term set sum = sum + ? where metadata_id = ? and start_ts >= ?",
-            (last["sum"] - old["sum"], last["metadata_id"], end.timestamp()),
-        )
+    if old is None or last["sum"] == old["sum"]:
+        return 0.0
+    shift = last["sum"] - old["sum"]
+    connection.execute(
+        "update statistics_short_term set sum = sum + ? where metadata_id = ? and start_ts >= ?",
+        (shift, last["metadata_id"], end.timestamp()),
+    )
+    return shift
 
 
 def new_five_minute_row(metadata_id: int, start: datetime, values: dict) -> dict:
@@ -201,19 +265,23 @@ def new_state(like: dict, state: str, at: datetime) -> dict:
             "state": state, "last_updated_ts": at.timestamp()}
 
 
-def restore_snapshot(recorder: Path, saved: dict, cleared_until: datetime | None = None) -> int:
+def open_database(recorder: Path | RecorderDatabase) -> RecorderDatabase:
+    return recorder if isinstance(recorder, RecorderDatabase) else RecorderDatabase(recorder)
+
+
+def restore_snapshot(recorder: Path | RecorderDatabase, saved: dict, cleared_until: datetime | None = None) -> int:
     """Puts back a snapshot, as Snapshot.to_json gives it; states and rows purged since are gone. Returns how many it
     put back.
 
     cleared_until: Home Assistant has just been asked to clear the period up to then, so wait for that first.
     """
-    database = RecorderDatabase(recorder)
+    database = open_database(recorder)
     if "start" not in saved:
         return _restore_first_format(database, saved)
     snapshot = Snapshot.from_json(saved)
     if cleared_until is not None:
         database.wait_until_cleared(snapshot.statistic_id, snapshot.start, min(snapshot.end, cleared_until))
-    database.replace(snapshot)
+    database.replace(snapshot, hours_from=cleared_until)
     return len(snapshot.states) + len(snapshot.five_minute_rows)
 
 

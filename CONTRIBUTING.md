@@ -8,3 +8,5 @@ pytest
 To release, publish a GitHub release from `main` with a new tag, such as `v0.2.0`. The Release workflow takes the version from the tag, tests, and attaches the integration's zip, which the Marketplace installs. Until the zip is attached, the Marketplace can't install that release. Only the zip holds the version: `pyproject.toml` and `manifest.json` stay at `0.0.0`.
 
 The tests run against a fake Home Assistant WebSocket server (`tests/fake_home_assistant.py`) and temporary SQLite databases with the recorder's tables (`tests/recorder_tables.py`). GitHub Actions runs them on Python 3.14 for every pull request.
+
+`tests/test_integration*.py` run a real Home Assistant with its own recorder. The integration writes to the recorder's tables directly, so it refuses a database schema version that isn't in `TESTED_SCHEMA_VERSIONS` in `custom_components/history_rewriter/recorder_runs.py`. When a Home Assistant release raises the version, update the pinned `homeassistant`, run those tests, then add the version.
