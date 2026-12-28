@@ -578,15 +578,17 @@ class RecalculateTab extends PreviewedTab {
   chartOf(rows, unit, oldName, newName) {
     const colour = (name) => getComputedStyle(this.page).getPropertyValue(name).trim();
     const line = (name, column, color) => ({
-      type: "line", id: name, name, color, showSymbol: rows.length === 1, sampling: "lttb", lineStyle: { width: 1.5 },
+      type: "line", id: name, name, color, showSymbol: rows.length === 1, sampling: "lttb",
+      // So that each line shows through the other
+      lineStyle: { width: 1.5, opacity: 0.5 },
       data: rows.map((row) => [row[0] * 1000, row[column]]),
     });
     return element("ha-chart-base", {
       hass: this.hass,
       height: "300px",
       data: [
-        line(oldName, 1, colour("--secondary-text-color") || "#727272"),
-        line(newName, 2, colour("--primary-color") || "#009ac7"),
+        line(oldName, 1, colour("--primary-color") || "#009ac7"),
+        line(newName, 2, colour("--accent-color") || "#ff9800"),
       ],
       options: {
         xAxis: { type: "time" },

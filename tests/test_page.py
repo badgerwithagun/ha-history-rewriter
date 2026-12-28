@@ -381,6 +381,20 @@ def test_a_total_whose_running_total_alone_is_wrong_shows_a_difference(page):
     ])
 
 
+def test_both_lines_of_a_chart_show_where_they_cross(page):
+    choose_sensor(page, "Heat output")
+    preview(page, "Heat output")
+    lines, theme = page.locator("ha-chart-base").evaluate("""(chart) => {
+        const theme = getComputedStyle(chart);
+        return [
+            chart.data.map(({ name, color, lineStyle }) => [name, color, lineStyle.opacity]),
+            ["--primary-color", "--accent-color"].map((name) => theme.getPropertyValue(name).trim()),
+        ];
+    }""")
+    assert lines == [["Recorded", theme[0], 0.5], ["Recalculated", theme[1], 0.5]]
+    assert theme[0] != theme[1]
+
+
 def test_hours_that_would_be_cleared_count_as_differences(page):
     choose_sensor(page, "Warm flow")
     preview(page, "Warm flow")
