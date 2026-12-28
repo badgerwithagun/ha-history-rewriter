@@ -65,10 +65,10 @@ def async_register_actions(hass: HomeAssistant, reports: Reports):
                 )
                 outcome = {"written": True, "backup": backup}
             else:
-                plan = plan_from_json(result["plan"])
-                writes = (
-                    await async_read(hass, folder, lambda runs: runs.preview(plan)) if is_sqlite(hass)
-                    else preview_rewrite(plan)
+                writes = await (
+                    async_read(hass, folder, lambda runs: runs.preview(plan_from_json(result["plan"])))
+                    if is_sqlite(hass)
+                    else hass.async_add_executor_job(lambda: preview_rewrite(plan_from_json(result["plan"])))
                 )
                 refusals = [refusal] if refusal else []
                 refusals += [reason for statistic_write in writes for reason in statistic_write.refusals]
