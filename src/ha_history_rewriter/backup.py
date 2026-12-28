@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
-from .reader import HistoryReader
+from .reader import HistoryReader, UnknownStatisticError
 from .recorder import RecorderError, RecorderTables, Snapshot, saved_snapshot
 
 if TYPE_CHECKING:
@@ -45,9 +45,16 @@ def export_statistic(
     """The statistic's hourly rows, as a backup.
 
     With the recorder's tables, its 5-minute rows and its entity's recorded states go in the backup's recorder.
+    An entity with recorded states and no statistics, such as a binary sensor, gets a backup of its states alone:
+    metadata null and no rows.
     """
     exported_at = datetime.now(timezone.utc)
-    ha_metadata, rows = read_statistic(reader, statistic_id, period_start, period_end)
+    try:
+        ha_metadata, rows = read_statistic(reader, statistic_id, period_start, period_end)
+    except UnknownStatisticError:
+        if tables is None:
+            raise
+        return _states_only_backup(reader, statistic_id, exported_at, period_start, period_end, tables)
     backup = {
         "statistic_id": statistic_id,
         "exported_at": exported_at.isoformat(),
@@ -67,6 +74,35 @@ def export_statistic(
     if tables is not None:
         backup["recorder"] = tables.snapshot(statistic_id, period_start, period_end).to_json()
     return backup
+
+
+def _states_only_backup(
+    reader: HistoryReader,
+    entity_id: str,
+    exported_at: datetime,
+    period_start: datetime,
+    period_end: datetime,
+    tables: RecorderTables,
+) -> dict:
+    snapshot = tables.snapshot(entity_id, period_start, period_end)
+    # A period an earlier restore left empty can still be exported while the entity has states after it
+    if not snapshot.states and tables.latest_state(entity_id) is None:
+        raise UnknownStatisticError(f"No statistics or recorded states found for {entity_id}")
+    return {
+        "statistic_id": entity_id,
+        "exported_at": exported_at.isoformat(),
+        "ha_version": reader.ha_version,
+        "metadata": None,
+        "period_start": period_start.isoformat(),
+        "period_end": period_end.isoformat(),
+        "rows": [],
+        "recorder": snapshot.to_json(),
+    }
+
+
+def is_states_only(backup: dict) -> bool:
+    """A backup of an entity's recorded states alone: it has no statistics."""
+    return backup.get("metadata") is None
 
 
 @dataclass
@@ -175,14 +211,21 @@ def restore(
     """Replaces the backup's period with its rows, so hours it had no row for end up empty.
 
     with_recent, by default if the writer reaches them, puts the period's 5-minute rows and recorded states back too.
+    A backup of recorded states alone (is_states_only) needs them, and puts back only those.
     The log entry is appended to log_file, if given, and returned.
     """
+    states_only = is_states_only(backup)
     if with_recent is None:
         with_recent = writer.tables is not None
+    if states_only and not with_recent:
+        raise RecorderError(f"{backup_id(backup)} holds only recorded states: restore it with the recorder's database")
     if with_recent and "recorder" not in backup:
         raise RecorderError(f"{backup_id(backup)} was exported without the recorder's database")
-    require_replaceable(writer, backup["statistic_id"])
-    replace_from_backup(writer, backup, saved_snapshot(writer.tables, backup) if with_recent else None)
+    if states_only:
+        writer.tables.replace(saved_snapshot(writer.tables, backup))
+    else:
+        require_replaceable(writer, backup["statistic_id"])
+        replace_from_backup(writer, backup, saved_snapshot(writer.tables, backup) if with_recent else None)
     log_entry = {
         "time": datetime.now(timezone.utc).isoformat(),
         "action": "restore",
@@ -192,7 +235,9 @@ def restore(
         "row_count": len(backup["rows"]),
         "backup": backup_id(backup),
     }
-    if (name := writer.stored_name(backup["metadata"])) != backup["metadata"]["name"]:
+    if states_only:
+        log_entry["states_only"] = True
+    elif (name := writer.stored_name(backup["metadata"])) != backup["metadata"]["name"]:
         log_entry["name_changed"] = {"from": backup["metadata"]["name"], "to": name}
     if log_file is not None:
         append_to_log(log_file, log_entry)

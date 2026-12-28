@@ -169,7 +169,9 @@ class RecorderTables(ABC):
         """Makes the snapshot's period hold exactly its rows and states, in one transaction; returns its seconds.
 
         Rows and states with an id are put back whole under it; those without get a new one.
-        The entity's latest state keeps its id: see _keeping_latest_id.
+        The entity's latest state keeps its id: see _keeping_latest_id. A state that pointed at one the snapshot leaves
+        out is linked to the state before it instead. So is the first state after the period, if it pointed at the
+        state before it.
         With hours_from, 5-minute rows after the period, such as the recorder compiled while a run to now was
         replaying, carry on from its last sum, and any hours compiled from hours_from on are brought in line with
         their 5-minute rows. Without it, later rows are left alone.
@@ -183,20 +185,28 @@ class RecorderTables(ABC):
             current_state_ids = _ids(STATES, current.states)
             current_rows = [row for row in current.five_minute_rows if row["start_ts"] < rows_end.timestamp()]
             next_state = next(iter(self._states(snapshot.statistic_id, snapshot.end.timestamp(), limit=1)), None)
+            replaced_ids = current_state_ids | _ids(STATES, states)
+            next_state_follows_period = next_state is not None and (
+                # unlink_states clears a link to a state the snapshot removes or puts back
+                next_state["old_state_id"] in replaced_ids
+                # A link to the state before it follows the period's new last state. A null link, as a purge leaves
+                # it, stays null.
+                or (next_state["old_state_id"] is not None
+                    and next_state["old_state_id"] == self._state_id_before(snapshot.statistic_id, next_state))
+            )
             # A later state may point at one removed as the state before it
-            self.unlink_states(current_state_ids | _ids(STATES, states))
-            self.delete_rows(STATES, current_state_ids | _ids(STATES, states))
+            self.unlink_states(replaced_ids)
+            self.delete_rows(STATES, replaced_ids)
             self.delete_rows(
                 FIVE_MINUTE_ROWS,
                 _ids(FIVE_MINUTE_ROWS, current_rows) | _ids(FIVE_MINUTE_ROWS, snapshot.five_minute_rows),
             )
             self.insert_rows(FIVE_MINUTE_ROWS, snapshot.five_minute_rows)
             self._insert_states(states)
-            if next_state and next_state["old_state_id"] in current_state_ids:
-                before = self.last_state_before(
-                    snapshot.statistic_id, datetime.fromtimestamp(next_state["last_updated_ts"], timezone.utc)
-                )
-                self.update_rows(STATES, [next_state | {"old_state_id": before["state_id"] if before else None}])
+            self._link_past_removed(snapshot.statistic_id, states, current_state_ids - _ids(STATES, states))
+            if next_state_follows_period:
+                state_id_before = self._state_id_before(snapshot.statistic_id, next_state)
+                self.update_rows(STATES, [next_state | {"old_state_id": state_id_before}])
             if hours_from is not None:
                 shift = self._carry_sums_on(current_rows, snapshot.five_minute_rows, rows_end)
                 self._restate_hours(snapshot.statistic_id, hours_from, rows_end, shift)
@@ -223,6 +233,19 @@ class RecorderTables(ABC):
             present.add(state.get("state_id"))
         self.insert_rows(STATES, rows)
         self.update_rows(STATES, linked_later)
+
+    def _link_past_removed(self, entity_id: str, states: list[dict], removed: set[int]):
+        """Links each state that pointed at a removed one to the state now before it."""
+        pointing = _ids(STATES, [state for state in states if state.get("old_state_id") in removed])
+        self.update_rows(
+            STATES,
+            [row | {"old_state_id": self._state_id_before(entity_id, row)}
+             for row in self.rows_by_id(STATES, pointing).values()],
+        )
+
+    def _state_id_before(self, entity_id: str, state: dict) -> int | None:
+        before = self.last_state_before(entity_id, datetime.fromtimestamp(state["last_updated_ts"], timezone.utc))
+        return before["state_id"] if before else None
 
     def _carry_sums_on(self, old_rows: list[dict], new_rows: list[dict], end: datetime) -> float:
         """Shifts the sums of the rows from end on by the change in the last row's sum, so they carry on from it.

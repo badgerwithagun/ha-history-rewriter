@@ -13,7 +13,9 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool, StaticPool
 
-from history_rewriter.ha_history_rewriter.backup import UnreadableFileError, UnsupportedStatisticError
+from history_rewriter.ha_history_rewriter.backup import (
+    UnreadableFileError, UnsupportedStatisticError, export_statistic, write_backup,
+)
 from history_rewriter.ha_history_rewriter.rewrite import ReplayedStates, RewriteError, RewritePlan, StatisticPlan
 from history_rewriter.run_folder import RunFolder
 from history_rewriter.session_writer import RecorderSessions
@@ -24,6 +26,7 @@ NINE, TEN, ELEVEN = (utc(2026, 11, 27, hour) for hour in (9, 10, 11))
 FIVE_PAST_ELEVEN, HALF_PAST_ELEVEN = ELEVEN + timedelta(minutes=5), ELEVEN + timedelta(minutes=30)
 HOURS = [NINE + timedelta(hours=age) for age in range(3)]
 ENERGY = "sensor.energy"
+CALLING = "binary_sensor.calling"
 
 
 @pytest.fixture
@@ -327,6 +330,50 @@ def test_states_recorded_while_the_clock_stepped_back_are_restored_with_their_li
     runs.restore(exported)
 
     assert recorded(database) == before
+
+
+@pytest.fixture
+def calling(tmp_path):
+    """A binary sensor with states at 09:00 and 11:00 and no statistics."""
+    path = make_recorder(
+        tmp_path / "home-assistant_v2.db", [(CALLING, NINE.timestamp(), "on"), (CALLING, ELEVEN.timestamp(), "off")], []
+    )
+    with sqlite3.connect(path) as connection:
+        connection.execute("delete from statistics_meta")
+    return path
+
+
+def states_only_backup(runs, tmp_path, edit=lambda states: states) -> str:
+    """Of 09:00 to 11:00, its states passed through edit, written to the run folder."""
+    with runs._sessions.read() as writer:
+        backup = export_statistic(writer, CALLING, NINE, ELEVEN, writer.tables)
+    backup["recorder"]["states"] = edit(backup["recorder"]["states"])
+    (tmp_path / "runs").mkdir(exist_ok=True)
+    with (tmp_path / "runs" / "calling.jsonl").open("w") as stream:
+        write_backup(backup, stream)
+    return "calling.jsonl"
+
+
+def test_a_restore_that_left_no_states_before_the_periods_end_can_be_put_back(calling, tmp_path):
+    runs = run_folder(calling, tmp_path)
+    before = recorded(calling)[0]
+
+    replaced, _ = runs.restore(states_only_backup(runs, tmp_path, lambda states: []))
+    assert [state["state"] for state in recorded(calling)[0]] == ["off"]
+    runs.restore(replaced)
+
+    # The 11:00 state's link was cleared with the state before it, and a null link stays null
+    assert recorded(calling)[0] == [before[0], before[1] | {"old_state_id": None}]
+
+
+def test_a_states_only_restore_committed_just_before_a_crash_is_logged(calling, tmp_path):
+    runs = run_folder(calling, tmp_path)
+    runs.restore(states_only_backup(runs, tmp_path, lambda states: [state | {"state": "off"} for state in states]))
+    die_around_the_commit(tmp_path)
+
+    runs.restore(states_only_backup(runs, tmp_path))
+
+    assert logged_actions(tmp_path)[:2] == ["committing", "restore"]
 
 
 def in_the_first_remaps_format(tmp_path, name):
