@@ -1,6 +1,7 @@
 {
   "domain": "history_rewriter",
   "name": "History Rewriter",
+  "categories": ["helpers.calculate_value"],
   "codeowners": ["@badgerwithagun"],
   "config_flow": true,
   "dependencies": ["http", "recorder"],
