@@ -9,14 +9,18 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .backup import PendingLog, append_to_log, export_statistic, read_backups, read_log, restore, write_backup
+from .backup import (
+    PendingLog, UnreadableFileError, append_to_log, export_statistic, read_backups, read_log, restore, write_backup,
+)
 from .reader import UnknownStatisticError, first_hour
+from .recorder import Snapshot
 from .rewrite import COMPILED_AFTER, RewriteError, RewritePlan, StatisticWrite, apply_rewrite, preview_rewrite, undo
 from .transaction import RecorderTransaction
 
 _LOGGER = logging.getLogger(__name__)
 LOG_NAME = "rewrites.jsonl"
 NAMES_SHOWN = 5
+BACKUP_FIELDS = {"statistic_id", "exported_at", "metadata", "period_start", "period_end", "rows"}
 
 
 class RunFolder:
@@ -125,18 +129,26 @@ class RunFolder:
             _LOGGER.warning("Couldn't add this run to %s: the next run will", self._log, exc_info=True)
 
     def _finish_log(self, recorder: RecorderTransaction):
-        if not self._log.is_file() or not (entries := read_log(self._log)):
+        entries = read_log(self._log) if self._log.is_file() else []
+        logged = []
+        while entries and entries[-1]["action"] != "committing":
+            logged.insert(0, entries.pop())
+        if not entries:
             return
         last = entries[-1]
-        if last["action"] != "committing":
+        if logged:
+            if logged == last["entries"][:len(logged)]:
+                # Only a committed run's entries are logged, and the crash cut them short
+                append_to_log(self._log, *last["entries"][len(logged):])
             return
         try:
-            backups = self._backups(last["file"])
-        except RewriteError:
+            held = [_holds(recorder, backup) for backup in self._backups(last["file"])]
+        except (RewriteError, UnreadableFileError):
+            held = [None]
+        holds_backups = False if False in held else None if None in held else True
+        if holds_backups is None:
             append_to_log(self._log, _entry("outcome_unknown", run=last["run"], file=last["file"]))
-            return
-        holds_backups = all(_hourly_rows(recorder, backup) == backup["rows"] for backup in backups)
-        if holds_backups == (last["run"] != "rewrite"):
+        elif holds_backups == (last["run"] != "rewrite"):
             append_to_log(self._log, *last["entries"])
         else:
             append_to_log(self._log, _entry("rolled_back", run=last["run"], file=last["file"]))
@@ -162,8 +174,15 @@ class RunFolder:
                 f"There is no backup {name} in {self._path}"
                 + (f". The newest are {', '.join(names)}" if names else ", which has none")
             )
-        if not (backups := read_backups(path.read_text())):
+        try:
+            backups = read_backups(path.read_text())
+        except ValueError as error:
+            raise UnreadableFileError(f"{path} isn't a backup: {error}") from error
+        if not backups:
             raise RewriteError(f"{path} holds no backups")
+        for backup in backups:
+            if not isinstance(backup, dict) or not BACKUP_FIELDS <= backup.keys():
+                raise UnreadableFileError(f"{path} isn't a backup: each needs {', '.join(sorted(BACKUP_FIELDS))}")
         return backups
 
 
@@ -171,9 +190,28 @@ def _entry(action: str, **fields) -> dict:
     return {"time": datetime.now(timezone.utc).isoformat(), "action": action} | fields
 
 
-def _hourly_rows(recorder: RecorderTransaction, backup: dict) -> list[dict]:
+def _holds(recorder: RecorderTransaction, backup: dict) -> bool | None:
+    """Whether the history is as the backup has it. None if it can't be told, as some has been purged since."""
     start, end = (datetime.fromisoformat(backup[time]) for time in ("period_start", "period_end"))
-    return export_statistic(recorder, backup["statistic_id"], start, end)["rows"]
+    if export_statistic(recorder, backup["statistic_id"], start, end)["rows"] != backup["rows"]:
+        return False
+    if not _holds_own_states(backup, recorder):
+        return True
+    saved = Snapshot.from_json(backup["recorder"])
+    current = recorder.snapshot(saved.statistic_id, saved.start, saved.end)
+    purged = False
+    for name, columns in (
+        ("states", ("last_updated_ts", "state")),
+        ("five_minute_rows", ("start_ts", "mean", "min", "max", "state", "sum")),
+    ):
+        old, now = (
+            [[row[column] for column in columns] for row in getattr(snapshot, name)] for snapshot in (saved, current)
+        )
+        # The recorder purges the oldest first
+        if now != old[len(old) - len(now):]:
+            return False
+        purged = purged or len(now) < len(old)
+    return None if purged else True
 
 
 def _holds_own_states(backup: dict, recorder: RecorderTransaction) -> bool:

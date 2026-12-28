@@ -138,6 +138,19 @@ def test_rewrite_is_a_dry_run_unless_told_to_write(home_assistant, tmp_path):
     assert result.new_hours == [utc(2026, 11, 27, 10)]
 
 
+def test_a_circular_mean_is_refused_before_anything_is_backed_up(home_assistant, tmp_path):
+    home_assistant.add_statistic(measurement("sensor.distance", "m"), hourly(0.512))
+    home_assistant.add_statistic(measurement("sensor.distance_millimetres", "mm") | {"mean_type": 2}, hourly(511.0))
+    period = utc(2026, 11, 27, 9), utc(2026, 11, 27, 10)
+
+    [refusal] = run_rewrite(home_assistant, tmp_path, MILLIMETRES_TEMPLATE, *period).refusals
+    assert "circular mean" in refusal
+    with pytest.raises(RewriteError, match="circular mean"):
+        run_rewrite(home_assistant, tmp_path, MILLIMETRES_TEMPLATE, *period, write=True)
+
+    assert (tmp_path / "backups.jsonl").read_text() == ""
+
+
 def test_rewrite_writes_hours_the_statistic_had_no_row_for_and_logs_them(home_assistant, tmp_path):
     home_assistant.add_statistic(measurement("sensor.distance", "m"), hourly(0.512, 0.514, 0.520))
     home_assistant.add_statistic(measurement("sensor.distance_millimetres", "mm"), hourly(511.0, None, 519.0))

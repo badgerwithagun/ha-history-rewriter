@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Callable, TextIO
 from zoneinfo import ZoneInfo
 
 from .backup import (
+    CIRCULAR_MEAN,
     PendingLog,
     UnsupportedVersionError,
     append_to_log,
@@ -324,6 +325,10 @@ def plan_rewrite(
     time_zone = ZoneInfo(reader.get_config()["time_zone"])
     plans = [target]
     refusals: dict[str, list[str]] = {}
+    if reader.get_statistics_metadata(target.statistic_id)["mean_type"] == CIRCULAR_MEAN:
+        refusals[target.statistic_id] = [
+            f"{target.statistic_id} has a circular mean, which a replay would average as arithmetic"
+        ]
     for derived_statistic in derived or []:
         if isinstance(derived_statistic, EnergyCost) and derived_statistic.price_entity:
             derived_statistic, price_refusals = _with_prices(reader, derived_statistic, target)
@@ -377,10 +382,10 @@ def apply_rewrite(
 
 
 def preview_rewrite(
-    plan: RewritePlan, client: HomeAssistantClient, recorder: Path | RecorderDatabase | None = None
+    plan: RewritePlan, client: HomeAssistantClient | None = None, recorder: Path | RecorderDatabase | None = None
 ) -> list[StatisticWrite]:
-    """What apply_rewrite would write or refuse."""
-    refusals = _refusals(plan, client)
+    """What apply_rewrite would write or refuse, or without a client, what the plan alone tells of that."""
+    refusals = _refusals(plan, client) if client else plan.refusals
     recorder_write = _recorder_write(plan, recorder)
     return [
         _statistic_write(

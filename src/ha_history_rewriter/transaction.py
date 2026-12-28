@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+from .backup import UnsupportedStatisticError
 from .reader import UnknownStatisticError
 from .recorder import FIVE_MINUTES, HOUR, RecorderDatabase
 
@@ -42,6 +43,9 @@ class RecorderTransaction(RecorderDatabase):
                 self.connection.rollback()
         finally:
             self.connection.close()
+
+    def wait_until_cleared(self, *_):
+        """Its clears are made at once, and waiting would hold the recorder up."""
 
     @contextmanager
     def _transaction(self):
@@ -78,9 +82,21 @@ class RecorderTransaction(RecorderDatabase):
         ]
 
     def require_importable(self, metadata: dict):
-        """Any statistic is, circular means included."""
+        """Circular means included, but only as the statistic is now: its unit and kind aren't written."""
+        current = self.get_statistics_metadata(metadata["statistic_id"])
+        for name, now, backed_up in (
+            ("unit", current["statistics_unit_of_measurement"], metadata["unit_of_measurement"]),
+            ("mean_type", current["mean_type"], metadata["mean_type"]),
+            ("has_sum", current["has_sum"], metadata["has_sum"]),
+        ):
+            if now != backed_up:
+                raise UnsupportedStatisticError(
+                    f"{metadata['statistic_id']} has a {name} of {now} now, and the backup has {backed_up}: "
+                    "its values can't be put back as they are"
+                )
 
     def import_statistics(self, metadata: dict, rows: list[dict]):
+        self.require_importable(metadata)
         metadata_id = self._written(metadata["statistic_id"])
         self.connection.executemany(
             """insert into statistics

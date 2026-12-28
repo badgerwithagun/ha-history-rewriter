@@ -9,7 +9,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 CLEAR_TIMEOUT = 60
@@ -51,6 +51,11 @@ class Snapshot:
 
         return cls(saved["statistic_id"], datetime.fromisoformat(saved["start"]), datetime.fromisoformat(saved["end"]),
                    decode(saved["five_minute_rows"]), decode(saved["states"]))
+
+
+def first_whole_hour(at: datetime) -> datetime:
+    hour = at.replace(minute=0, second=0, microsecond=0)
+    return hour if hour == at else hour + timedelta(hours=1)
 
 
 class RecorderDatabase:
@@ -280,7 +285,10 @@ def restore_snapshot(recorder: Path | RecorderDatabase, saved: dict, cleared_unt
         return _restore_first_format(database, saved)
     snapshot = Snapshot.from_json(saved)
     if cleared_until is not None:
-        database.wait_until_cleared(snapshot.statistic_id, snapshot.start, min(snapshot.end, cleared_until))
+        # Only whole hours are cleared: replace deletes the rows before them itself
+        database.wait_until_cleared(
+            snapshot.statistic_id, first_whole_hour(snapshot.start), min(snapshot.end, cleared_until)
+        )
     database.replace(snapshot, hours_from=cleared_until)
     return len(snapshot.states) + len(snapshot.five_minute_rows)
 

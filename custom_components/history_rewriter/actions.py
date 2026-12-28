@@ -12,8 +12,8 @@ from homeassistant.util import dt as dt_util
 
 from .const import CONF_FOLDER, DEFAULT_FOLDER, DOMAIN
 from .ha_history_rewriter.plan_json import plan_from_json
-from .ha_history_rewriter.rewrite import CYCLES, StatisticWrite
-from .recorder_runs import async_read, async_write, write_refusal
+from .ha_history_rewriter.rewrite import CYCLES, StatisticWrite, preview_rewrite
+from .recorder_runs import async_read, async_write, is_sqlite, write_refusal
 from .replay import Replays
 from .reports import Reports
 
@@ -65,7 +65,11 @@ def async_register_actions(hass: HomeAssistant, reports: Reports):
                 )
                 outcome = {"written": True, "backup": backup}
             else:
-                writes = await async_read(hass, folder, lambda runs: runs.preview(plan_from_json(result["plan"])))
+                plan = plan_from_json(result["plan"])
+                writes = (
+                    await async_read(hass, folder, lambda runs: runs.preview(plan)) if is_sqlite(hass)
+                    else preview_rewrite(plan)
+                )
                 refusals = [refusal] if refusal else []
                 refusals += [reason for statistic_write in writes for reason in statistic_write.refusals]
                 outcome = {"written": False, "refusals": refusals}

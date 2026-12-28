@@ -175,6 +175,21 @@ def test_rows_arent_written_until_home_assistant_has_cleared_them(tmp_path):
         )
 
 
+def test_only_the_whole_hours_home_assistant_clears_are_waited_for(home_assistant, tmp_path, millimetres):
+    with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
+        half_past = utc(2026, 11, 27, 9, 30)
+        backup = export_statistic(
+            client, "sensor.distance_millimetres", half_past, utc(2026, 11, 27, 11), millimetres
+        )
+        database = sqlite3.connect(millimetres)
+        database.execute(
+            "insert into statistics_short_term (metadata_id, start_ts, mean) values (?, ?, 9)", (MILLIMETRES, at(9, 40))
+        )
+        database.commit()
+        restore(client, backup, recorder=millimetres)
+    assert at(9, 40) not in rows_of(millimetres, MILLIMETRES, "mean")
+
+
 def test_a_run_to_now_writes_5_minute_rows_and_states_past_the_last_hour(home_assistant, tmp_path, millimetres):
     before = recorded(millimetres)
     result = run_rewrite(

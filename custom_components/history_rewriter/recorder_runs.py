@@ -18,7 +18,7 @@ from homeassistant.const import __version__
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
-from .ha_history_rewriter.backup import UnsupportedStatisticError
+from .ha_history_rewriter.backup import UnreadableFileError, UnsupportedStatisticError
 from .ha_history_rewriter.reader import UnknownStatisticError
 from .ha_history_rewriter.recorder import RecorderError
 from .ha_history_rewriter.rewrite import RewriteError
@@ -42,18 +42,30 @@ class RunTask(RecorderTask):
             return
         try:
             result = self.work(self.run_folder)
-        except Exception as error:  # noqa: BLE001
+        except BaseException as error:
             self.done.set_exception(error)
-        else:
+            if not isinstance(error, Exception):
+                raise
+            return
+        try:
             # The recorder looks its latest 5-minute rows up by IDs it remembers, which may be gone
             get_short_term_statistics_run_cache(instance.hass).remove_metadata_ids(self.run_folder.written_metadata_ids)
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception(
+                "The run is committed, but recent statistics may be missing until Home Assistant is restarted"
+            )
+        finally:
             self.done.set_result(result)
+
+
+def is_sqlite(hass: HomeAssistant) -> bool:
+    return get_instance(hass).dialect_name == "sqlite"
 
 
 def write_refusal(hass: HomeAssistant) -> str | None:
     """Why this Home Assistant's recorder can't be written to."""
     recorder = get_instance(hass)
-    if recorder.dialect_name != "sqlite":
+    if not is_sqlite(hass):
         return f"Only a SQLite recorder database can be written to, and this one is {recorder.dialect_name}"
     if recorder.migration_in_progress:
         return "The recorder's database is being upgraded: try again when that is done"
@@ -76,7 +88,7 @@ async def async_write(hass: HomeAssistant, folder: Path, work: Callable[[RunFold
 
 async def async_read(hass: HomeAssistant, folder: Path, work: Callable[[RunFolder], Any]) -> Any:
     """For work that writes nothing to the recorder."""
-    if get_instance(hass).dialect_name != "sqlite":
+    if not is_sqlite(hass):
         raise ServiceValidationError(write_refusal(hass))
     with _as_action_errors():
         return await get_instance(hass).async_add_executor_job(work, _run_folder(hass, folder))
@@ -90,7 +102,9 @@ def _run_folder(hass: HomeAssistant, folder: Path) -> RunFolder:
 def _as_action_errors():
     try:
         yield
-    except (RewriteError, RecorderError, UnknownStatisticError, UnsupportedStatisticError) as error:
+    except (
+        RewriteError, RecorderError, UnknownStatisticError, UnreadableFileError, UnsupportedStatisticError
+    ) as error:
         raise ServiceValidationError(str(error)) from error
     except (sqlite3.Error, OSError) as error:
         _LOGGER.exception("The run failed, and changed no history")

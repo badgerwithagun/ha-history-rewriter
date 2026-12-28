@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
 from .reader import HistoryReader
-from .recorder import RecorderDatabase, RecorderError, open_database, restore_snapshot
+from .recorder import RecorderDatabase, RecorderError, first_whole_hour, open_database, restore_snapshot
 
 if TYPE_CHECKING:
     from .client import HomeAssistantClient
@@ -27,6 +27,10 @@ class UnsupportedStatisticError(Exception):
 
 
 class UnsupportedVersionError(Exception):
+    pass
+
+
+class UnreadableFileError(Exception):
     pass
 
 
@@ -85,13 +89,49 @@ def append_to_log(log_file: Path | PendingLog, *entries: dict):
     if isinstance(log_file, PendingLog):
         log_file.entries.extend(entries)
         return
+    _mend_last_line(Path(log_file))
     with Path(log_file).open("a") as file:
         file.write("".join(json.dumps(entry) + "\n" for entry in entries))
 
 
 def read_log(log_file: Path | PendingLog) -> list[dict]:
     path = log_file.path if isinstance(log_file, PendingLog) else Path(log_file)
-    return [json.loads(line) for line in path.read_text().splitlines()]
+    lines = path.read_bytes().splitlines(keepends=True)
+    if lines and not _is_whole(lines[-1]):
+        lines.pop()
+    entries = []
+    for number, line in enumerate(lines, 1):
+        entry = _json_or_none(line)
+        if not isinstance(entry, dict) or "action" not in entry:
+            raise UnreadableFileError(f"Line {number} of {path} isn't a log entry: correct or remove it")
+        entries.append(entry)
+    return entries
+
+
+def _mend_last_line(log_file: Path):
+    """Removes a last line that a crash cut off, which would spoil the next entry too."""
+    if not log_file.is_file():
+        return
+    with log_file.open("rb+") as file:
+        content = file.read()
+        if not content or content.endswith(b"\n"):
+            return
+        last_line = content.splitlines()[-1]
+        if _is_whole(last_line):
+            file.write(b"\n")
+        else:
+            file.truncate(len(content) - len(last_line))
+
+
+def _is_whole(last_line: bytes) -> bool:
+    return last_line.endswith(b"\n") or _json_or_none(last_line) is not None
+
+
+def _json_or_none(line: bytes):
+    try:
+        return json.loads(line)
+    except ValueError:
+        return None
 
 
 def write_backup(backup: dict, stream: TextIO):
@@ -170,11 +210,8 @@ def replace_period(client: HomeAssistantClient, backup: dict):
     statistic_id = backup["statistic_id"]
     require_range_clear(client, statistic_id)
     client.require_importable(backup["metadata"])
-    start = datetime.fromisoformat(backup["period_start"])
-    first_hour = start.replace(minute=0, second=0, microsecond=0)
-    if first_hour != start:
-        first_hour += timedelta(hours=1)
-    client.clear_statistics(statistic_id, first_hour, datetime.fromisoformat(backup["period_end"]))
+    start, end = (datetime.fromisoformat(backup[time]) for time in ("period_start", "period_end"))
+    client.clear_statistics(statistic_id, first_whole_hour(start), end)
     if backup["rows"]:
         client.import_statistics(backup["metadata"], backup["rows"])
 
