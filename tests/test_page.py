@@ -344,8 +344,7 @@ def page(home_assistant, browser):
 def choose_sensor(page, name):
     # The page opens at the tab of the last run
     page.get_by_role("tab", name="Recalculate").click()
-    page.locator("ha-entity-picker").first.click()
-    page.page.get_by_text(name, exact=True).last.click()
+    choose_option(page, page.locator("ha-entity-picker").first, name)
 
 
 def preview(page, name):
@@ -454,7 +453,13 @@ def choose_date(page, date):
 
 
 def choose_statistic(page, name, picker=0):
-    page.locator("ha-statistic-picker").nth(picker).click()
+    choose_option(page, page.locator("ha-statistic-picker").nth(picker), name)
+
+
+def choose_option(page, picker, name):
+    picker.click()
+    # A choice made before it has finished opening is lost
+    expect(picker.locator("ha-picker-field.opened")).to_be_visible()
     options = page.page.locator("ha-picker-combo-box")
     options.get_by_text(name, exact=True).last.click()
     # It takes the focus back until it has closed
