@@ -7,6 +7,7 @@ import os
 import struct
 import sys
 from asyncio.subprocess import PIPE, Process
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -25,6 +26,14 @@ PASSED_ON = ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "LD_LIBRARY_PATH", "LD_PREL
 LOG_KEPT = 4000
 
 
+class MissingInputsError(ServiceValidationError):
+    """The template reads entities that have no history and no current state."""
+
+    def __init__(self, message: str, entity_ids: list[str]):
+        super().__init__(message)
+        self.entity_ids = entity_ids
+
+
 class Replays:
     def __init__(self, hass: HomeAssistant):
         self._hass = hass
@@ -36,15 +45,18 @@ class Replays:
     @contextmanager
     def only_run(self, name: str):
         """Keeps other runs out."""
-        if self._stopping:
-            raise ServiceValidationError("History Rewriter is stopping")
-        if self._running:
-            raise ServiceValidationError(f"{self._running} is running{self._progress}: try again later")
+        self.require_idle()
         self._running, self._progress = name, ""
         try:
             yield
         finally:
             self._running = None
+
+    def require_idle(self):
+        if self._stopping:
+            raise ServiceValidationError("History Rewriter is stopping")
+        if self._running:
+            raise ServiceValidationError(f"{self._running} is running{self._progress}: try again later")
 
     async def async_stop(self):
         self._stopping = True
@@ -52,8 +64,8 @@ class Replays:
             _kill(self._process)
             await self._process.wait()
 
-    async def async_replay(self, request: dict) -> dict:
-        """Only within only_run."""
+    async def async_replay(self, request: dict, on_progress: Callable[[int, int], None] | None = None) -> dict:
+        """Only within only_run. on_progress takes the hours done and the hours there are."""
         self._process = process = await asyncio.create_subprocess_exec(
             sys.executable, "-c", START, *sys.path, str(Path(__file__).parent),
             stdin=PIPE, stdout=PIPE, stderr=PIPE,
@@ -64,7 +76,7 @@ class Replays:
             if self._stopping:
                 _kill(process)
             await _send(process, json_bytes(request))
-            return await self._async_converse(process)
+            return await self._async_converse(process, on_progress)
         except (asyncio.IncompleteReadError, ConnectionError):
             if self._stopping:
                 raise HomeAssistantError("The replay was stopped before it finished") from None
@@ -77,7 +89,7 @@ class Replays:
             await process.wait()
             await log
 
-    async def _async_converse(self, process: Process) -> dict:
+    async def _async_converse(self, process: Process, on_progress: Callable[[int, int], None] | None) -> dict:
         while True:
             message = await _receive(process)
             match message["type"]:
@@ -85,6 +97,10 @@ class Replays:
                     await _send(process, await async_answer(self._hass, message["command"]))
                 case "progress":
                     self._progress = f", {message['hours_done']:,} of {message['hours']:,} hours done"
+                    if on_progress:
+                        on_progress(message["hours_done"], message["hours"])
+                case "error" if message.get("missing_inputs"):
+                    raise MissingInputsError(message["error"], message["missing_inputs"])
                 case "error":
                     raise ServiceValidationError(message["error"])
                 case "result":

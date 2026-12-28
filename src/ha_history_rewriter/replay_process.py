@@ -74,8 +74,11 @@ def main():
         replay = {"backtest": _backtest, "rewrite": _plan_rewrite}[request["action"]]
         pipe.send({"type": "result", "result": replay(pipe, request)})
     except MissingInputError as error:
-        pipe.send({"type": "error", "error": f"No statistics, setting or current state for "
-                                             f"{', '.join(error.entity_ids)}: give each a state in settings"})
+        pipe.send({
+            "type": "error", "missing_inputs": list(error.entity_ids),
+            "error": f"No statistics, setting or current state for {', '.join(error.entity_ids)}: "
+                     "give each a state in settings",
+        })
     except (BacktestError, RewriteError, UnknownStatisticError, yaml.YAMLError) as error:
         pipe.send({"type": "error", "error": str(error)})
 
@@ -95,7 +98,9 @@ def _plan_rewrite(pipe: Pipe, request: dict) -> dict:
     ]
     plan = plan_rewrite(pipe, template, start, end if request["end"] else None, derived=derived, **options)
     return {
-        "summary": plan.backtest.summary, "report": plan.backtest.html_report(), "plan": plan_to_json(plan),
+        "summary": plan.backtest.summary, "report": plan.backtest.html_report(), "chart": plan.backtest.chart_lines(),
+        "unit": pipe.get_statistics_metadata(plan.target.statistic_id)["statistics_unit_of_measurement"],
+        "template_sha256": plan.template_sha256, "plan": plan_to_json(plan),
     }
 
 

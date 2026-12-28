@@ -27,7 +27,7 @@ def find_template(config_dir: Path, entity_id: str) -> str:
         section = _helper_section(config_dir, registry_entry["config_entry_id"], entity_id)
     else:
         section = _yaml_section(config_dir, entity_id, registry_entry and registry_entry["unique_id"])
-    return yaml.safe_dump([section], allow_unicode=True, sort_keys=False)
+    return yaml.dump([section], Dumper=_Dumper, allow_unicode=True, sort_keys=False, width=float("inf"))
 
 
 def _helper_section(config_dir: Path, config_entry_id: str, entity_id: str) -> dict:
@@ -76,6 +76,18 @@ def _storage(config_dir: Path, name: str) -> dict:
 
 def _as_list(value) -> list:
     return value if isinstance(value, list) else [value]
+
+
+class _Dumper(yaml.SafeDumper):
+    """Writes templates as people do: several lines as a | block, and one with single quotes in double quotes."""
+
+
+def _represent_text(dumper: _Dumper, text: str) -> yaml.ScalarNode:
+    style = "|" if "\n" in text else '"' if "'" in text and '"' not in text else None
+    return dumper.represent_scalar("tag:yaml.org,2002:str", text, style=style)
+
+
+_Dumper.add_representer(str, _represent_text)
 
 
 class _Loader(yaml.SafeLoader):

@@ -8,6 +8,7 @@ import sys
 import threading
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -129,12 +130,20 @@ class RealHomeAssistant:
 
     def run_action(self, data: dict, token: str | None = None, action: str = "backtest") -> dict:
         """The reply to one of history_rewriter's actions run as Developer tools runs it: as a script of one action."""
+        return self.command({"type": "execute_script", "sequence": [
+            {"action": f"history_rewriter.{action}", "data": data, "response_variable": "service_result"},
+            {"stop": "done", "response_variable": "service_result"},
+        ]}, token)
+
+    def command(self, command: dict, token: str | None = None) -> dict:
+        with self.websocket(token) as connection:
+            connection.send(json.dumps({"id": 1} | command))
+            return json.loads(connection.recv())
+
+    @contextmanager
+    def websocket(self, token: str | None = None):
         with connect(self.websocket_url, max_size=None, proxy=None) as connection:
             connection.recv()
             connection.send(json.dumps({"type": "auth", "access_token": token or self.admin_token}))
             assert json.loads(connection.recv())["type"] == "auth_ok"
-            connection.send(json.dumps({"id": 1, "type": "execute_script", "sequence": [
-                {"action": f"history_rewriter.{action}", "data": data, "response_variable": "service_result"},
-                {"stop": "done", "response_variable": "service_result"},
-            ]}))
-            return json.loads(connection.recv())
+            yield connection

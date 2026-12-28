@@ -63,6 +63,14 @@ class BacktestResult:
         writer.writeheader()
         writer.writerows(self.comparison)
 
+    def chart_lines(self) -> list[list]:
+        """What the report charts: each hour's start in seconds, its old value and its new one."""
+        field = self.fields[0]
+        return [
+            [datetime.fromisoformat(row["start"]).timestamp(), row[f"old_{field}"], row[f"new_{field}"]]
+            for row in self.comparison
+        ]
+
     def html_report(self) -> str:
         """A chart of old and new, with the summary."""
         return html_report(self.comparison, self.summary, self.fields[0])

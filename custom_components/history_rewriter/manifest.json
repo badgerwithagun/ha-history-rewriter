@@ -4,7 +4,7 @@
   "categories": ["helpers.calculate_value"],
   "codeowners": ["@badgerwithagun"],
   "config_flow": true,
-  "dependencies": ["http", "recorder"],
+  "dependencies": ["frontend", "http", "panel_custom", "recorder", "websocket_api"],
   "documentation": "https://github.com/badgerwithagun/ha-history-rewriter",
   "integration_type": "service",
   "iot_class": "calculated",

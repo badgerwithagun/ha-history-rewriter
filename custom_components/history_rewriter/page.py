@@ -1,0 +1,160 @@
+"""The sidebar page: its panel, and the WebSocket commands it calls."""
+
+import asyncio
+import hashlib
+import logging
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import voluptuous as vol
+from homeassistant.components import frontend, panel_custom, websocket_api
+from homeassistant.components.http import StaticPathConfig
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import config_validation as cv
+
+from .const import DOMAIN
+from .ha_history_rewriter.backtest_errors import BacktestError
+from .ha_history_rewriter.config_folder import find_template
+from .replay import MissingInputsError
+from .runs import async_rewrite, async_undo, loaded_entry, replay_request
+
+_LOGGER = logging.getLogger(__name__)
+SCRIPT = Path(__file__).parent / "page.js"
+SCRIPT_URL = "/history_rewriter/page.js"
+URL_PATH = "history-rewriter"
+PREVIEW_SCHEMA = {
+    vol.Required("entity_id"): cv.entity_domain("sensor"),
+    vol.Optional("template"): str,
+    vol.Optional("start"): cv.datetime,
+    vol.Optional("end"): cv.datetime,
+    vol.Optional("settings"): {cv.entity_id: vol.Any(str, int, float, bool)},
+}
+
+
+class PageRuns:
+    """The page's latest run, kept so that closing the page neither stops it nor loses its result."""
+
+    def __init__(self, hass: HomeAssistant):
+        self._hass = hass
+        self._listeners: set[Callable[[dict | None], None]] = set()
+        self.latest: dict | None = None
+
+    @callback
+    def async_listen(self, listener: Callable[[dict | None], None]) -> Callable[[], None]:
+        """Calls listener with the latest run now, and each time it changes."""
+        self._listeners.add(listener)
+        listener(self.latest)
+        return lambda: self._listeners.discard(listener)
+
+    @callback
+    def async_start(self, kind: str, fields: dict, work: Callable[[Callable[[int, int], None]], Awaitable[dict]]):
+        """work takes what to report progress to, and returns the run's result."""
+        loaded_entry(self._hass).runtime_data.require_idle()
+        self.latest = {"id": uuid4().hex, "kind": kind, "status": "running", **fields}
+        self._tell()
+        self._hass.async_create_background_task(self._async_run(self.latest["id"], work), f"{DOMAIN} {kind}")
+
+    async def _async_run(self, run_id: str, work: Callable[[Callable[[int, int], None]], Awaitable[dict]]):
+        def change(**fields: Any):
+            if self.latest["id"] == run_id:
+                self.latest = self.latest | fields
+                self._tell()
+
+        try:
+            result = await work(lambda hours_done, hours: change(progress={"hours_done": hours_done, "hours": hours}))
+        except MissingInputsError as error:
+            change(status="failed", error=str(error), missing_inputs=error.entity_ids)
+        except HomeAssistantError as error:
+            change(status="failed", error=str(error))
+        except asyncio.CancelledError:
+            change(status="failed", error="Home Assistant stopped before the run finished")
+            raise
+        except Exception:
+            _LOGGER.exception("The page's run failed")
+            change(status="failed", error="The run failed: Home Assistant's log has the details")
+        else:
+            change(status="done", result=result)
+
+    def _tell(self):
+        for listener in list(self._listeners):
+            listener(self.latest)
+
+
+async def async_set_up_page(hass: HomeAssistant):
+    """Once for each start of Home Assistant, as neither can be taken back."""
+    await hass.http.async_register_static_paths([StaticPathConfig(SCRIPT_URL, str(SCRIPT), cache_headers=True)])
+    _register_commands(hass, PageRuns(hass))
+
+
+async def async_show_page(hass: HomeAssistant):
+    # Browsers keep the script for a month, so a new version needs a new address
+    version = await hass.async_add_executor_job(lambda: hashlib.sha256(SCRIPT.read_bytes()).hexdigest()[:12])
+    await panel_custom.async_register_panel(
+        hass, URL_PATH, "history-rewriter-page", sidebar_title="History Rewriter",
+        sidebar_icon="mdi:chart-timeline-variant", module_url=f"{SCRIPT_URL}?{version}", require_admin=True,
+    )
+
+
+@callback
+def async_hide_page(hass: HomeAssistant):
+    frontend.async_remove_panel(hass, URL_PATH)
+
+
+def _register_commands(hass: HomeAssistant, page_runs: PageRuns):
+    def command(name: str, fields: dict | None = None):
+        """An administrator's command, whose handler's result or error is its reply."""
+        def register(handler: Callable[[dict], Awaitable[Any]]):
+            @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/{name}"} | (fields or {}))
+            @websocket_api.require_admin
+            @websocket_api.async_response
+            async def answer(_hass: HomeAssistant, connection: websocket_api.ActiveConnection, message: dict):
+                try:
+                    connection.send_result(message["id"], await handler(message))
+                except (HomeAssistantError, BacktestError) as error:
+                    connection.send_error(message["id"], "refused", str(error))
+
+            websocket_api.async_register_command(hass, answer)
+
+        return register
+
+    @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/subscribe"})
+    @websocket_api.require_admin
+    @callback
+    def subscribe(_hass: HomeAssistant, connection: websocket_api.ActiveConnection, message: dict):
+        connection.send_result(message["id"])
+        connection.subscriptions[message["id"]] = page_runs.async_listen(
+            lambda run: connection.send_message(websocket_api.event_message(message["id"], run))
+        )
+
+    websocket_api.async_register_command(hass, subscribe)
+
+    @command("definition", {vol.Required("entity_id"): cv.entity_domain("sensor")})
+    async def definition(message: dict) -> str:
+        return await hass.async_add_executor_job(find_template, Path(hass.config.config_dir), message["entity_id"])
+
+    def start_rewrite(kind: str, inputs: dict, previewed_template: str | None = None):
+        async def rewrite(on_progress: Callable[[int, int], None]) -> dict:
+            request = replay_request(hass, "rewrite", **inputs) | {"utility_meters": {}, "energy_costs": {}}
+            outcome, replay = await async_rewrite(hass, request, kind == "write", on_progress, previewed_template)
+            return outcome | {name: replay[name] for name in ("summary", "chart", "unit", "template_sha256")}
+
+        page_runs.async_start(kind, {"inputs": inputs}, rewrite)
+
+    @command("preview", PREVIEW_SCHEMA)
+    async def preview(message: dict):
+        start_rewrite("preview", {name: value for name, value in message.items() if name not in ("id", "type")})
+
+    @command("write", {vol.Required("preview"): str})
+    async def write(message: dict):
+        """Writes from the inputs and definition of the latest preview."""
+        latest = page_runs.latest
+        if latest is None or (latest["id"], latest["kind"], latest["status"]) != (message["preview"], "preview", "done"):
+            raise HomeAssistantError("That preview is no longer the latest: preview again")
+        start_rewrite("write", latest["inputs"], latest["result"]["template_sha256"])
+
+    @command("undo", {vol.Required("backup"): cv.string})
+    async def undo(message: dict):
+        page_runs.async_start("undo", {"backup": message["backup"]}, lambda _: async_undo(hass, message["backup"]))
