@@ -85,7 +85,8 @@ def _states_only_backup(
     tables: RecorderTables,
 ) -> dict:
     snapshot = tables.snapshot(entity_id, period_start, period_end)
-    if not snapshot.states and tables.last_state_before(entity_id, period_end) is None:
+    # A period an earlier restore left empty can still be exported while the entity has states after it
+    if not snapshot.states and tables.latest_state(entity_id) is None:
         raise UnknownStatisticError(f"No statistics or recorded states found for {entity_id}")
     return {
         "statistic_id": entity_id,

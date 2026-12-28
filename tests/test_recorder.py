@@ -212,6 +212,41 @@ def test_an_edited_states_only_backup_removes_a_false_change(home_assistant, cal
     assert states[4]["old_state_id"] == 1
 
 
+def test_undoing_an_edit_that_removed_every_state_in_the_period_links_the_next_state_back(home_assistant, calling):
+    before = recorded(calling)
+    with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
+        backup = export_calling(client, calling)
+        edited = backup | {"recorder": backup["recorder"] | {"states": []}}
+        restore(SpookWriter(client, calling), edited)
+        restore(SpookWriter(client, calling), backup)
+    assert recorded(calling) == before
+
+
+def test_a_null_link_after_the_period_stays_null(home_assistant, calling):
+    """As the recorder's purge leaves it."""
+    database = sqlite3.connect(calling)
+    database.execute("update states set old_state_id = null where state_id = 4")
+    database.commit()
+    with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
+        backup = export_calling(client, calling)
+        backup["recorder"]["states"] = backup["recorder"]["states"][:1]
+        restore(SpookWriter(client, calling), backup)
+    states = {state["state_id"]: state for state in recorded(calling)[0]}
+    assert states[4]["old_state_id"] is None
+
+
+def test_a_period_left_with_no_states_before_its_end_is_exported_while_the_entity_has_later_ones(
+    home_assistant, calling
+):
+    database = sqlite3.connect(calling)
+    database.execute("update states set old_state_id = null")
+    database.execute("delete from states where state_id < 4")
+    database.commit()
+    with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
+        backup = export_calling(client, calling)
+    assert backup["recorder"]["states"] == []
+
+
 def test_a_state_left_out_of_a_backup_has_the_next_one_linked_to_the_one_before(home_assistant, calling):
     with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
         backup = export_calling(client, calling)

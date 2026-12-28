@@ -10,8 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .ha_history_rewriter.backup import (
-    PendingLog, UnreadableFileError, append_to_log, backup_id, export_statistic, read_backups, read_log, restore,
-    write_backup,
+    PendingLog, UnreadableFileError, append_to_log, backup_id, export_statistic, is_states_only, read_backups, read_log,
+    restore, write_backup,
 )
 from .ha_history_rewriter.reader import UnknownStatisticError, first_hour
 from .ha_history_rewriter.recorder import RecorderError, RecorderTables, is_first_format, saved_snapshot
@@ -218,8 +218,10 @@ def _entry(action: str, **fields) -> dict:
 def _holds(writer: SessionWriter, backup: dict, made_by_remap: bool) -> bool | None:
     """Whether the history is as the backup has it. None if it can't be told, as some has been purged since."""
     start, end = (datetime.fromisoformat(backup[time]) for time in ("period_start", "period_end"))
-    if export_statistic(writer, backup["statistic_id"], start, end)["rows"] != backup["rows"]:
-        return False
+    # A backup of states alone has no hourly rows, and its entity no statistics to export them from
+    if not is_states_only(backup):
+        if export_statistic(writer, backup["statistic_id"], start, end)["rows"] != backup["rows"]:
+            return False
     if not _holds_own_states(backup, writer.tables):
         return True
     saved = saved_snapshot(writer.tables, backup)
