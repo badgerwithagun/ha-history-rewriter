@@ -5,6 +5,7 @@ import pytest
 
 from fake_home_assistant import FakeHomeAssistant
 from ha_history_rewriter.backup import backup_id
+from ha_history_rewriter.spook_writer import SpookWriter
 from ha_history_rewriter import (
     AuthenticationError,
     HomeAssistantClient,
@@ -111,7 +112,7 @@ def test_restore_puts_back_the_exported_rows_after_they_were_rewritten(home_assi
             [{"start": "2026-11-27T10:00:00+00:00", "mean": 9.9, "min": 9.9, "max": 9.9, "state": 9.9, "sum": 9.9}],
         )
 
-        restore(client, original_backup, tmp_path / "rewrites.jsonl")
+        restore(SpookWriter(client), original_backup, tmp_path / "rewrites.jsonl")
 
         backup_after_restore = export_statistic(client, statistic_id, period_start, period_end)
     assert without_exported_at_and_name(backup_after_restore) == without_exported_at_and_name(original_backup)
@@ -123,8 +124,8 @@ def test_each_restore_appends_a_log_entry_naming_the_backup(home_assistant, tmp_
         backup = export_statistic(
             client, "sensor.meter", utc(2026, 11, 27, 9), utc(2026, 11, 27, 12)
         )
-        restore(client, backup, log_file)
-        restore(client, backup, log_file)
+        restore(SpookWriter(client), backup, log_file)
+        restore(SpookWriter(client), backup, log_file)
 
     entries = [json.loads(line) for line in log_file.read_text().splitlines()]
     assert len(entries) == 2
@@ -146,7 +147,7 @@ def test_restore_records_that_spook_replaces_a_null_name_with_the_statistic_id(h
         backup = export_statistic(
             client, "sensor.meter", utc(2026, 11, 27, 9), utc(2026, 11, 27, 12)
         )
-        returned_entry = restore(client, backup, log_file)
+        returned_entry = restore(SpookWriter(client), backup, log_file)
 
     logged_entry = json.loads(log_file.read_text())
     assert logged_entry == returned_entry
@@ -163,7 +164,7 @@ def test_rejected_import_raises_home_assistant_error_and_is_not_logged(home_assi
         home_assistant.fail_service_calls("home_assistant_error", "Recorder is not running")
 
         with pytest.raises(HomeAssistantError, match="Recorder is not running") as error:
-            restore(client, backup, log_file)
+            restore(SpookWriter(client), backup, log_file)
 
     assert error.value.code == "home_assistant_error"
     assert not log_file.exists()
@@ -183,7 +184,7 @@ def test_restore_refuses_a_circular_mean_because_spook_would_import_it_as_arithm
         )
 
         with pytest.raises(UnsupportedStatisticError, match="circular mean"):
-            restore(client, backup, log_file)
+            restore(SpookWriter(client), backup, log_file)
 
     assert home_assistant.metadata["sensor.wind_direction"]["mean_type"] == 2
     assert not log_file.exists()
@@ -222,7 +223,7 @@ def test_restore_reproduces_the_backup_exactly_removing_rows_added_since(home_as
             [{"start": "2026-11-27T11:00:00+00:00", "mean": 0.6, "min": 0.6, "max": 0.6}],
         )
 
-        restore(client, backup, tmp_path / "rewrites.jsonl")
+        restore(SpookWriter(client), backup, tmp_path / "rewrites.jsonl")
 
     assert sorted(home_assistant.statistics[statistic_id]) == [
         datetime(2026, 11, 27, 9, tzinfo=timezone.utc).timestamp() * 1000,
@@ -239,4 +240,4 @@ def test_restore_refuses_where_home_assistant_could_only_clear_the_whole_statist
             )
 
             with pytest.raises(UnsupportedVersionError, match="2026.12"):
-                restore(client, backup, tmp_path / "rewrites.jsonl")
+                restore(SpookWriter(client), backup, tmp_path / "rewrites.jsonl")

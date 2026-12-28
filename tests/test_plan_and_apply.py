@@ -9,9 +9,10 @@ import pytest
 
 from ha_history_rewriter import HomeAssistantClient
 from ha_history_rewriter.plan_json import plan_from_json, plan_to_json
-from ha_history_rewriter.recorder import RecorderDatabase
+from ha_history_rewriter.recorder_database import RecorderDatabase
 from ha_history_rewriter.remap import RemapError, apply_remap, plan_remap
 from ha_history_rewriter.rewrite import RewriteError, apply_rewrite, plan_rewrite
+from ha_history_rewriter.spook_writer import SpookWriter
 from test_backtest import template_yaml, utc
 from test_recorder import MILLIMETRES, millimetres, states_of  # noqa: F401
 from test_remap import DOUBLE, at, column, recorder, level  # noqa: F401
@@ -53,6 +54,15 @@ def test_planning_and_the_recorder_database_dont_need_websockets():
     subprocess.run([sys.executable, "-c", blocked], check=True, env={"PYTHONPATH": "src"})
 
 
+def test_the_shared_steps_know_neither_front_end():
+    front_ends = {f"ha_history_rewriter.{name}" for name in ("cli", "client", "spook_writer", "recorder_database")}
+    loaded = (
+        "import sys; from ha_history_rewriter import backup, plan_json, recorder, remap, rewrite, writer; "
+        f"sys.exit(', '.join({front_ends} & sys.modules.keys()) or None)"
+    )
+    subprocess.run([sys.executable, "-c", loaded], check=True, env={"PYTHONPATH": "src"})
+
+
 def test_a_rewrite_planned_by_a_reader_is_applied_after_being_sent(home_assistant, client, files, millimetres):  # noqa: F811
     plan = plan_rewrite(
         ReaderOnly(client), template_yaml(MILLIMETRES_TEMPLATE), utc(2026, 11, 27, 9), utc(2026, 11, 27, 11)
@@ -61,7 +71,7 @@ def test_a_rewrite_planned_by_a_reader_is_applied_after_being_sent(home_assistan
 
     received = plan_from_json(plan_to_json(plan))
     assert received == dataclasses.replace(plan, backtest=None)
-    apply_rewrite(received, client, recorder=millimetres, **files)
+    apply_rewrite(received, SpookWriter(client, millimetres), **files)
 
     assert stored_means(home_assistant, "sensor.distance_millimetres") == {
         hour.hour: row["mean"] for hour, row in plan.target.rows.items()
@@ -75,19 +85,19 @@ def test_a_rewrite_to_now_isnt_applied_without_the_recorder(home_assistant, clie
         now=utc(2026, 11, 27, 11, 5),
     )
     with pytest.raises(RewriteError, match="recorder"):
-        apply_rewrite(plan, client, **files)
+        apply_rewrite(plan, SpookWriter(client), **files)
 
 
 def test_a_remap_planned_by_a_reader_is_applied_after_being_sent(level, client, files, recorder):  # noqa: F811
     plan = plan_remap(
         ReaderOnly(client), DOUBLE, "sensor.level", at(9), at(12), sums=["sensor.used"],
-        database=RecorderDatabase(recorder), now=at(13),
+        tables=RecorderDatabase(recorder), now=at(13),
     )
     assert column(level, "sensor.level", "mean") == [90.0, 70.0, 50.0]
     with pytest.raises(RemapError, match="recorder"):
-        apply_remap(plan, client, **files)
+        apply_remap(plan, SpookWriter(client), **files)
 
-    apply_remap(sent(plan), client, database=RecorderDatabase(recorder), **files)
+    apply_remap(sent(plan), SpookWriter(client, recorder), **files)
 
     assert column(level, "sensor.level", "mean") == [180.0, 140.0, 100.0]
     assert column(level, "sensor.used", "sum") == [0.0, 40.0, 80.0, 100.0]

@@ -9,17 +9,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
 from .reader import HistoryReader
-from .recorder import RecorderDatabase, RecorderError, first_whole_hour, open_database, restore_snapshot
+from .recorder import RecorderError, RecorderTables, Snapshot
 
 if TYPE_CHECKING:
-    from .client import HomeAssistantClient
+    from .writer import HistoryWriter
 
 ROW_FIELDS = ("mean", "min", "max", "state", "sum")
 CIRCULAR_MEAN = 2
-
-
-CLEAR_RANGE_VERSION = (2026, 12)
-"""The first Home Assistant release checked to clear only a range of a statistic's rows: older ones clear it all."""
 
 
 class UnsupportedStatisticError(Exception):
@@ -34,32 +30,28 @@ class UnreadableFileError(Exception):
     pass
 
 
-def require_range_clear(client: HomeAssistantClient, statistic_id: str):
-    year, month = (int(part) for part in client.ha_version.split(".")[:2])
-    if (year, month) < CLEAR_RANGE_VERSION:
-        raise UnsupportedVersionError(
-            f"{statistic_id}: replacing a period of statistics needs Home Assistant "
-            f"{'.'.join(map(str, CLEAR_RANGE_VERSION))} or later to clear it, but this is {client.ha_version}"
-        )
+def require_replaceable(writer: HistoryWriter, statistic_id: str):
+    if refusal := writer.refusal(statistic_id):
+        raise UnsupportedVersionError(refusal)
 
 
 def export_statistic(
-    client: HomeAssistantClient,
+    reader: HistoryReader,
     statistic_id: str,
     period_start: datetime,
     period_end: datetime,
-    recorder: Path | RecorderDatabase | None = None,
+    tables: RecorderTables | None = None,
 ) -> dict:
     """The statistic's hourly rows, as a backup.
 
-    With the recorder's database, its 5-minute rows and its entity's recorded states go in the backup's recorder.
+    With the recorder's tables, its 5-minute rows and its entity's recorded states go in the backup's recorder.
     """
     exported_at = datetime.now(timezone.utc)
-    ha_metadata, rows = read_statistic(client, statistic_id, period_start, period_end)
+    ha_metadata, rows = read_statistic(reader, statistic_id, period_start, period_end)
     backup = {
         "statistic_id": statistic_id,
         "exported_at": exported_at.isoformat(),
-        "ha_version": client.ha_version,
+        "ha_version": reader.ha_version,
         "metadata": {
             "statistic_id": statistic_id,
             "source": ha_metadata["source"],
@@ -72,8 +64,8 @@ def export_statistic(
         "period_end": period_end.isoformat(),
         "rows": rows,
     }
-    if recorder is not None:
-        backup["recorder"] = open_database(recorder).snapshot(statistic_id, period_start, period_end).to_json()
+    if tables is not None:
+        backup["recorder"] = tables.snapshot(statistic_id, period_start, period_end).to_json()
     return backup
 
 
@@ -163,32 +155,34 @@ def legacy_backup_name(backup: dict) -> str:
 
 
 def read_statistic(
-    client: HistoryReader, statistic_id: str, period_start: datetime, period_end: datetime
+    reader: HistoryReader, statistic_id: str, period_start: datetime, period_end: datetime
 ) -> tuple[dict, list[dict]]:
     """The statistic's metadata, and its hourly rows in its statistics unit, shaped for import."""
-    ha_metadata = client.get_statistics_metadata(statistic_id)
+    ha_metadata = reader.get_statistics_metadata(statistic_id)
     unit_class = ha_metadata["unit_class"]
     units_wanted = {unit_class: ha_metadata["statistics_unit_of_measurement"]} if unit_class is not None else None
-    rows = client.statistics_during_period(statistic_id, period_start, period_end, units_wanted)
+    rows = reader.statistics_during_period(statistic_id, period_start, period_end, units_wanted)
     return ha_metadata, [_row_for_import(row) for row in rows]
 
 
 def restore(
-    client: HomeAssistantClient,
+    writer: HistoryWriter,
     backup: dict,
     log_file: Path | PendingLog | None = None,
-    recorder: Path | RecorderDatabase | None = None,
+    *,
+    with_recent: bool | None = None,
 ) -> dict:
     """Replaces the backup's period with its rows, so hours it had no row for end up empty.
 
-    With the recorder's database, the period's 5-minute rows and recorded states are put back from the backup too.
+    with_recent, by default if the writer reaches them, puts the period's 5-minute rows and recorded states back too.
     The log entry is appended to log_file, if given, and returned.
     """
-    if recorder is not None and "recorder" not in backup:
+    if with_recent is None:
+        with_recent = writer.tables is not None
+    if with_recent and "recorder" not in backup:
         raise RecorderError(f"{backup_id(backup)} was exported without the recorder's database")
-    replace_period(client, backup)
-    if recorder is not None:
-        restore_snapshot(recorder, backup["recorder"], cleared_until=datetime.fromisoformat(backup["period_end"]))
+    require_replaceable(writer, backup["statistic_id"])
+    replace_from_backup(writer, backup, Snapshot.from_json(backup["recorder"]) if with_recent else None)
     log_entry = {
         "time": datetime.now(timezone.utc).isoformat(),
         "action": "restore",
@@ -198,22 +192,16 @@ def restore(
         "row_count": len(backup["rows"]),
         "backup": backup_id(backup),
     }
-    if backup["metadata"]["name"] is None and client.names_unnamed_statistics:
-        log_entry["name_changed"] = {"from": None, "to": backup["statistic_id"]}
+    if (name := writer.stored_name(backup["metadata"])) != backup["metadata"]["name"]:
+        log_entry["name_changed"] = {"from": backup["metadata"]["name"], "to": name}
     if log_file is not None:
         append_to_log(log_file, log_entry)
     return log_entry
 
 
-def replace_period(client: HomeAssistantClient, backup: dict):
-    """Clears the backup's period, hourly and 5-minute rows, then imports its rows."""
-    statistic_id = backup["statistic_id"]
-    require_range_clear(client, statistic_id)
-    client.require_importable(backup["metadata"])
+def replace_from_backup(writer: HistoryWriter, backup: dict, recent: Snapshot | None):
     start, end = (datetime.fromisoformat(backup[time]) for time in ("period_start", "period_end"))
-    client.clear_statistics(statistic_id, first_whole_hour(start), end)
-    if backup["rows"]:
-        client.import_statistics(backup["metadata"], backup["rows"])
+    writer.replace_period(backup["metadata"], start, end, backup["rows"], recent)
 
 
 def _row_for_import(row: dict) -> dict:

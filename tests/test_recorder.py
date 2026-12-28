@@ -5,7 +5,9 @@ import pytest
 
 from ha_history_rewriter import HomeAssistantClient
 from ha_history_rewriter.backup import export_statistic, restore
-from ha_history_rewriter.recorder import RecorderDatabase, RecorderError, Snapshot
+from ha_history_rewriter.recorder import RecorderError, Snapshot
+from ha_history_rewriter.recorder_database import RecorderDatabase
+from ha_history_rewriter.spook_writer import SpookWriter, wait_until_cleared
 from ha_history_rewriter.rewrite import RewriteError, UndoError
 from recorder_tables import clear_like_home_assistant, make_recorder, recorded
 from test_backtest import hourly, measurement, utc
@@ -148,14 +150,15 @@ def test_export_and_restore_take_the_recorders_rows_and_states_too(home_assistan
     before = recorded(millimetres)
     with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
         backup = export_statistic(
-            client, "sensor.distance_millimetres", utc(2026, 11, 27, 9), utc(2026, 11, 27, 11), millimetres
+            client, "sensor.distance_millimetres", utc(2026, 11, 27, 9), utc(2026, 11, 27, 11),
+            RecorderDatabase(millimetres),
         )
         assert backup["recorder"]["states"]
         database = sqlite3.connect(millimetres)
         database.execute("delete from states where state_id = 2")
         database.execute("update statistics_short_term set mean = 9 where id = 1")
         database.commit()
-        restore(client, backup, recorder=millimetres)
+        restore(SpookWriter(client, millimetres), backup)
     assert recorded(millimetres) == before
 
 
@@ -163,14 +166,14 @@ def test_restore_refuses_a_backup_exported_without_the_recorder(home_assistant, 
     with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
         backup = export_statistic(client, "sensor.distance_millimetres", utc(2026, 11, 27, 9), utc(2026, 11, 27, 11))
         with pytest.raises(RecorderError, match="without the recorder"):
-            restore(client, backup, recorder=millimetres)
+            restore(SpookWriter(client, millimetres), backup)
 
 
 def test_rows_arent_written_until_home_assistant_has_cleared_them(tmp_path):
     path = make_recorder(tmp_path / "home-assistant_v2.db", [], [("sensor.level", at(9), 1.0, 1.0, 1.0, None, None)])
     with pytest.raises(RecorderError, match="hadn't cleared"):
-        RecorderDatabase(path).wait_until_cleared(
-            "sensor.level", datetime.fromtimestamp(at(9), timezone.utc), datetime.fromtimestamp(at(10), timezone.utc),
+        wait_until_cleared(
+            RecorderDatabase(path), "sensor.level", datetime.fromtimestamp(at(9), timezone.utc), datetime.fromtimestamp(at(10), timezone.utc),
             timeout=0,
         )
 
@@ -179,14 +182,15 @@ def test_only_the_whole_hours_home_assistant_clears_are_waited_for(home_assistan
     with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
         half_past = utc(2026, 11, 27, 9, 30)
         backup = export_statistic(
-            client, "sensor.distance_millimetres", half_past, utc(2026, 11, 27, 11), millimetres
+            client, "sensor.distance_millimetres", half_past, utc(2026, 11, 27, 11),
+            RecorderDatabase(millimetres),
         )
         database = sqlite3.connect(millimetres)
         database.execute(
             "insert into statistics_short_term (metadata_id, start_ts, mean) values (?, ?, 9)", (MILLIMETRES, at(9, 40))
         )
         database.commit()
-        restore(client, backup, recorder=millimetres)
+        restore(SpookWriter(client, millimetres), backup)
     assert at(9, 40) not in rows_of(millimetres, MILLIMETRES, "mean")
 
 

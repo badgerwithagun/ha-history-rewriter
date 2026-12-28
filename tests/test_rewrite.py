@@ -8,7 +8,9 @@ import pytest
 from fake_home_assistant import FakeHomeAssistant
 from ha_history_rewriter import HomeAssistantClient, HomeAssistantError
 from ha_history_rewriter.backup import backup_id, legacy_backup_name, read_backups
-from ha_history_rewriter.rewrite import EnergyCost, RewriteError, UndoError, UtilityMeter, rewrite, undo
+from ha_history_rewriter.command_line_runs import rewrite
+from ha_history_rewriter.rewrite import EnergyCost, RewriteError, UndoError, UtilityMeter, undo
+from ha_history_rewriter.spook_writer import SpookWriter
 from test_backtest import hourly, hourly_totals, measurement, read_csv, template_yaml, total, utc
 
 MILLIMETRES_TEMPLATE = """
@@ -52,7 +54,7 @@ def saved_backup(tmp_path, key):
 
 def run_undo(home_assistant, tmp_path, key, recorder=None):
     with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
-        return undo(client, saved_backup(tmp_path, key), tmp_path / "rewrites.jsonl", recorder)
+        return undo(SpookWriter(client, recorder), saved_backup(tmp_path, key), tmp_path / "rewrites.jsonl")
 
 
 def stored_means(home_assistant, statistic_id):

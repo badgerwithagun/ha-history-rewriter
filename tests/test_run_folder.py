@@ -7,14 +7,19 @@ import sqlite3
 from datetime import timedelta
 
 import pytest
+from sqlalchemy import create_engine, event
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import NullPool
 
-from ha_history_rewriter.backup import UnreadableFileError, UnsupportedStatisticError
-from ha_history_rewriter.rewrite import ReplayedStates, RewriteError, RewritePlan, StatisticPlan
-from ha_history_rewriter.run_folder import RunFolder
+from history_rewriter.ha_history_rewriter.backup import UnreadableFileError, UnsupportedStatisticError
+from history_rewriter.ha_history_rewriter.rewrite import ReplayedStates, RewriteError, RewritePlan, StatisticPlan
+from history_rewriter.run_folder import RunFolder
+from history_rewriter.session_writer import RecorderSessions
 from recorder_tables import make_recorder, recorded
 from test_backtest import utc
 
-NINE, ELEVEN = utc(2026, 11, 27, 9), utc(2026, 11, 27, 11)
+NINE, TEN, ELEVEN = (utc(2026, 11, 27, hour) for hour in (9, 10, 11))
 FIVE_PAST_ELEVEN, HALF_PAST_ELEVEN = ELEVEN + timedelta(minutes=5), ELEVEN + timedelta(minutes=30)
 HOURS = [NINE + timedelta(hours=age) for age in range(3)]
 ENERGY = "sensor.energy"
@@ -41,7 +46,13 @@ def database(tmp_path):
 
 @pytest.fixture
 def runs(database, tmp_path):
-    return RunFolder(tmp_path / "runs", database, "2026.12.1")
+    engine = create_engine(f"sqlite:///{database}", poolclass=NullPool)
+
+    @event.listens_for(engine, "connect")
+    def enforce_foreign_keys_like_home_assistant(connection, _):
+        connection.execute("pragma foreign_keys = on")
+
+    return RunFolder(tmp_path / "runs", RecorderSessions(sessionmaker(engine)))
 
 
 def plan_to_ten_past_eleven():
@@ -94,7 +105,7 @@ def test_a_run_that_fails_leaves_no_trace(runs, database, tmp_path):
     connection = sqlite3.connect(database)
     connection.execute("create trigger full before insert on states begin select raise(abort, 'disk full'); end")
     before = contents(database)
-    with pytest.raises(sqlite3.IntegrityError, match="disk full"):
+    with pytest.raises(IntegrityError, match="disk full"):
         runs.rewrite(plan_to_ten_past_eleven())
     assert contents(database) == before
     assert list((tmp_path / "runs").iterdir()) == []
@@ -248,6 +259,20 @@ def test_a_restore_is_undone_by_restoring_what_it_replaced(runs, database):
 
     runs.restore(replaced)
     assert contents(database) == rewritten
+
+
+def test_states_are_restored_without_links_to_what_has_been_purged_since(runs, database):
+    exported, _ = runs.export(ENERGY, TEN, HOURS[2] + timedelta(hours=1))
+    connection = sqlite3.connect(database)
+    connection.execute("update states set old_state_id = null, attributes_id = null")
+    connection.execute("delete from states where state_id = 1")
+    connection.execute("delete from state_attributes")
+    connection.commit()
+
+    runs.restore(exported)
+
+    [state] = recorded(database)[0]
+    assert (state["state"], state["old_state_id"], state["attributes_id"]) == ("2.1", None, None)
 
 
 def test_history_moved_from_another_sensor_is_restored_without_that_sensors_states(runs, database, tmp_path):
