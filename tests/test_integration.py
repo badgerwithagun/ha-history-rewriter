@@ -6,8 +6,10 @@ import threading
 import time
 import tomllib
 from datetime import datetime, timedelta, timezone
+from importlib.metadata import version
 from pathlib import Path
 
+import homeassistant
 import pytest
 
 from build_integration_zip import INTEGRATION
@@ -189,3 +191,10 @@ def test_a_replay_process_that_dies_is_an_error_and_lets_the_next_run(home_assis
 def test_the_integration_has_the_packages_version():
     project = tomllib.loads((Path(__file__).parent.parent / "pyproject.toml").read_text())["project"]
     assert json.loads((INTEGRATION / "manifest.json").read_text())["version"] == project["version"]
+
+
+@pytest.mark.parametrize("component", ["recorder", "frontend"])
+def test_the_pinned_packages_are_those_home_assistant_installs(component):
+    manifest = json.loads((Path(homeassistant.__file__).parent / "components" / component / "manifest.json").read_text())
+    installed = [f"{name}=={version(name)}" for name in (pin.split("==")[0] for pin in manifest["requirements"])]
+    assert installed == manifest["requirements"]
