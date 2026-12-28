@@ -10,7 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from real_home_assistant import INTEGRATION, RealHomeAssistant
+from build_integration_zip import INTEGRATION
+from real_home_assistant import RealHomeAssistant
 
 TEMPLATE = """
 template:

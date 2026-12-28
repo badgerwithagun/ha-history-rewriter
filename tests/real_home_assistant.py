@@ -11,9 +11,8 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
+from build_integration_zip import build_integration_zip
 from websockets.sync.client import connect
-
-INTEGRATION = Path(__file__).parent.parent / "custom_components" / "history_rewriter"
 
 
 class RealHomeAssistant:
@@ -27,8 +26,7 @@ class RealHomeAssistant:
             self._port = free.getsockname()[1]
         self.url = f"http://127.0.0.1:{self._port}"
         self.websocket_url = f"ws://127.0.0.1:{self._port}/api/websocket"
-        shutil.copytree(INTEGRATION, config_dir / "custom_components" / "history_rewriter",
-                        ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.unpack_archive(build_integration_zip(config_dir), config_dir / "custom_components" / "history_rewriter")
 
     def __enter__(self):
         self._thread.start()

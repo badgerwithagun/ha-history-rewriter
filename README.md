@@ -43,7 +43,9 @@ Both restate a sensor's history. They differ in where the new values come from.
 
 The `history_rewriter` integration runs a backtest from inside Home Assistant, with no access token and no command line. It can't write history yet: use the command line for that. It needs Home Assistant 2026.12 or later.
 
-Copy it into Home Assistant's config folder, restart Home Assistant, then add **History Rewriter** under Settings > Devices & services.
+To install it from the Marketplace, connect the Marketplace to GitHub, then add `badgerwithagun/ha-history-rewriter` as a custom repository of type integration and download it. Restart Home Assistant if it asks, then add **History Rewriter** under Settings > Devices & services.
+
+To install it by hand, copy it into Home Assistant's config folder and restart Home Assistant before adding it.
 
 ```bash
 cp -rL custom_components/history_rewriter /config/custom_components/
@@ -374,5 +376,7 @@ Puts back what a `rewrite` or `remap` replaced, for each backup in the files, in
 pip install -e '.[backtest,test]'
 pytest
 ```
+
+To release, raise the version in `pyproject.toml` and `manifest.json`, then run the Release workflow on `main`. It tests, then publishes a GitHub release with the integration's zip, which the Marketplace installs.
 
 The tests run against a fake Home Assistant WebSocket server (`tests/fake_home_assistant.py`) and temporary SQLite databases with the recorder's tables (`tests/recorder_tables.py`). GitHub Actions runs them on Python 3.14 for every pull request.
