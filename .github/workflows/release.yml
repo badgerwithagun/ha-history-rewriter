@@ -1,0 +1,54 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ github.event.release.tag_name }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  attach-zip:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set the version
+        run: scripts/set_version.sh "$TAG"
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.14"
+          activate-environment: true
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+
+      - name: Install
+        run: uv pip install -e '.[backtest,test]'
+
+      - name: Test
+        run: pytest
+
+      - name: Attach the zip
+        run: gh release upload "$TAG" "$(python scripts/build_integration_zip.py "$RUNNER_TEMP")" --clobber
+
+  # The release's tag stays on the commit it was made from, so main records the version afterwards
+  record-version:
+    needs: attach-zip
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Commit the version
+        run: |
+          scripts/set_version.sh "$TAG"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git diff --quiet || git commit -am "Set version to ${TAG#v}"
+          git push origin main
