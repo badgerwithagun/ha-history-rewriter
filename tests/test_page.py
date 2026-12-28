@@ -1,0 +1,349 @@
+"""The sidebar page's commands, and the page itself in a browser, on a real Home Assistant."""
+
+import json
+import os
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pytest
+import yaml
+from playwright.sync_api import expect, sync_playwright
+
+from real_home_assistant import RealHomeAssistant
+
+TEMPLATES = """
+template:
+  - sensor:
+      - name: Heat output
+        unique_id: heat_output
+        unit_of_measurement: W
+        state_class: measurement
+        state: |
+          {% set rise = states('sensor.flow_temperature') | float - 20 %}
+          {{ rise * 14 }}
+      - name: Heat supplied
+        unique_id: heat_supplied
+        unit_of_measurement: kWh
+        state_class: total_increasing
+        state: "{{ states('sensor.heat_meter') | float }}"
+      - name: Warm flow
+        unique_id: warm_flow
+        state_class: measurement
+        state: "{{ states('sensor.flow_temperature') | float }}"
+        availability: "{{ states('sensor.flow_temperature') | float >= 48 }}"
+      - name: Orphan
+        unique_id: orphan
+        state_class: measurement
+        state: "{{ states('sensor.flow_temperature') | float * states('input_number.removed') | float(1) }}"
+"""
+TIME_ZONE = "Asia/Tokyo"
+"""Away from UTC all year, so that a time read in the wrong zone shows."""
+THIS_HOUR = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+HOURS = [THIS_HOUR - timedelta(hours=age) for age in range(48, 0, -1)]
+CHANGED = 30
+"""How many of the hours were recorded with the definition before this one."""
+HEAT, ORPHAN = "sensor.heat_output", "sensor.orphan"
+RECORDED = [(30.0 + i - 20) * (10 if i < CHANGED else 14) for i in range(len(HOURS))]
+RECALCULATED = [(30.0 + i - 20) * 14 for i in range(len(HOURS))]
+
+
+@pytest.fixture(scope="module")
+def home_assistant(tmp_path_factory):
+    config_dir = tmp_path_factory.mktemp("config")
+    (config_dir / "configuration.yaml").write_text(TEMPLATES)
+    (config_dir / ".storage").mkdir()
+    # Else Home Assistant opens its first-time setup in place of the page
+    (config_dir / ".storage" / "onboarding").write_text(json.dumps({
+        "version": 4, "minor_version": 1, "key": "onboarding",
+        "data": {"done": ["user", "core_config", "analytics", "integration"]},
+    }))
+    with RealHomeAssistant(config_dir, time_zone=TIME_ZONE) as home_assistant:
+        home_assistant.add_statistic("sensor.flow_temperature", "°C", {hour: 30.0 + i for i, hour in enumerate(HOURS)})
+        home_assistant.add_statistic(HEAT, "W", dict(zip(HOURS, RECORDED)))
+        home_assistant.add_statistic(ORPHAN, "W", {hour: 1.0 for hour in HOURS})
+        meter = [float(i) for i in range(len(HOURS))]
+        home_assistant.add_total("sensor.heat_meter", "kWh", dict(zip(HOURS, meter)))
+        home_assistant.add_total("sensor.heat_supplied", "kWh", dict.fromkeys(HOURS, 0.0), states=meter)
+        home_assistant.add_statistic("sensor.warm_flow", "°C", {hour: 30.0 + i for i, hour in enumerate(HOURS)})
+        home_assistant.run(set_up_template_sensors(home_assistant.hass))
+        path = "/api/config/config_entries/flow"
+        _, form = home_assistant.request(path, {"handler": "history_rewriter"}, home_assistant.admin_token)
+        home_assistant.request(f"{path}/{json.loads(form)['flow_id']}", {}, home_assistant.admin_token)
+        yield home_assistant
+
+
+async def set_up_template_sensors(hass):
+    from homeassistant.helpers import entity_registry
+    from homeassistant.setup import async_setup_component
+
+    hass.states.async_set("sensor.flow_temperature", "50")
+    hass.states.async_set("sensor.heat_meter", "48")
+    assert await async_setup_component(hass, "template", yaml.safe_load(TEMPLATES))
+    await hass.async_block_till_done()
+    registry = entity_registry.async_get(hass)
+    await registry._store.async_save(registry._data_to_save())
+
+
+def command(home_assistant, name, token=None, **fields):
+    return home_assistant.command({"type": f"history_rewriter/{name}"} | fields, token)
+
+
+def run_to_its_end(home_assistant, name, **fields) -> list[dict]:
+    """Every state of the run that the command starts."""
+    with home_assistant.websocket() as connection:
+        connection.send(json.dumps({"id": 1, "type": "history_rewriter/subscribe"}))
+        assert json.loads(connection.recv())["success"]
+        connection.recv()
+        connection.send(json.dumps({"id": 2, "type": f"history_rewriter/{name}"} | fields))
+        states = []
+        while not states or states[-1]["status"] == "running":
+            message = json.loads(connection.recv(timeout=60))
+            if message["type"] == "event":
+                states.append(message["event"])
+            else:
+                assert message["success"], message
+        return states
+
+
+@contextmanager
+def configuration(home_assistant, text):
+    path = Path(home_assistant.hass.config.config_dir, "configuration.yaml")
+    path.write_text(text)
+    try:
+        yield
+    finally:
+        path.write_text(TEMPLATES)
+
+
+def wait_until_idle(home_assistant):
+    with home_assistant.websocket() as connection:
+        connection.send(json.dumps({"id": 1, "type": "history_rewriter/subscribe"}))
+        connection.recv()
+        while json.loads(connection.recv(timeout=60))["event"]["status"] == "running":
+            pass
+
+
+def hourly_means(home_assistant, statistic_id=HEAT) -> list[float]:
+    reply = home_assistant.command({
+        "type": "recorder/statistics_during_period", "statistic_ids": [statistic_id], "period": "hour",
+        "start_time": HOURS[0].isoformat(), "end_time": THIS_HOUR.isoformat(), "types": ["mean"],
+    })
+    return [row["mean"] for row in reply["result"][statistic_id]]
+
+
+def test_a_preview_is_written_then_undone(home_assistant):
+    *running, preview = run_to_its_end(home_assistant, "preview", entity_id=HEAT)
+    assert {state["status"] for state in running} == {"running"}
+    assert preview["result"]["unit"] == "W"
+    assert preview["result"]["charts"]["mean"] == [
+        [hour.timestamp(), pytest.approx(old), pytest.approx(new)]
+        for hour, old, new in zip(HOURS, RECORDED, RECALCULATED)
+    ]
+    assert hourly_means(home_assistant) == pytest.approx(RECORDED)
+
+    written = run_to_its_end(home_assistant, "write", preview=preview["id"])[-1]
+    assert hourly_means(home_assistant) == pytest.approx(RECALCULATED)
+
+    run_to_its_end(home_assistant, "undo", backup=written["result"]["backup"])
+    assert hourly_means(home_assistant) == pytest.approx(RECORDED)
+
+
+def test_only_the_latest_preview_can_be_written(home_assistant):
+    earlier = run_to_its_end(home_assistant, "preview", entity_id=HEAT)[-1]
+    run_to_its_end(home_assistant, "preview", entity_id=HEAT, end=HOURS[2].isoformat())
+    reply = command(home_assistant, "write", preview=earlier["id"])
+    assert "no longer the latest" in reply["error"]["message"]
+
+
+def test_a_definition_changed_since_the_preview_isnt_written(home_assistant):
+    preview = run_to_its_end(home_assistant, "preview", entity_id=HEAT)[-1]
+    with configuration(home_assistant, TEMPLATES.replace("rise * 14", "rise * 15")):
+        reply = command(home_assistant, "write", preview=preview["id"])
+    assert "has changed since the preview" in reply["error"]["message"]
+    assert hourly_means(home_assistant) == pytest.approx(RECORDED)
+
+
+def test_a_run_is_refused_while_another_is_going(home_assistant):
+    entry = home_assistant.hass.config_entries.async_loaded_entries("history_rewriter")[0]
+    with entry.runtime_data.only_run("A rewrite of sensor.other"):
+        reply = command(home_assistant, "preview", entity_id=HEAT)
+    assert "A rewrite of sensor.other is running" in reply["error"]["message"]
+
+
+def test_one_of_two_runs_started_together_is_refused(home_assistant):
+    with home_assistant.websocket() as one, home_assistant.websocket() as other:
+        for connection in (one, other):
+            connection.send(json.dumps({"id": 1, "type": "history_rewriter/preview", "entity_id": HEAT}))
+        replies = [json.loads(connection.recv()) for connection in (one, other)]
+    assert sorted(reply["success"] for reply in replies) == [False, True]
+    wait_until_idle(home_assistant)
+
+
+def test_a_definition_with_a_fixed_state_can_be_previewed(home_assistant):
+    template = yaml.safe_dump([{"sensor": [{"name": "Heat output", "state": "5"}]}])
+    preview = run_to_its_end(home_assistant, "preview", entity_id=HEAT, template=template)[-1]
+    assert {new for _, _, new in preview["result"]["charts"]["mean"]} == {5}
+
+
+@pytest.mark.parametrize("name", ["definition", "preview"])
+def test_a_syntax_error_in_the_configuration_is_shown(home_assistant, name):
+    with configuration(home_assistant, "template: [\n"):
+        reply = command(home_assistant, name, entity_id=HEAT)
+    assert "configuration.yaml" in reply["error"]["message"]
+
+
+def test_an_emptied_definition_is_refused(home_assistant):
+    reply = command(home_assistant, "preview", entity_id=HEAT, template="\n")
+    assert reply["error"]["message"] == "The definition to try is empty"
+
+
+def test_the_definition_is_given_as_it_can_be_edited(home_assistant):
+    definition = command(home_assistant, "definition", entity_id=HEAT)["result"]
+    orphan = command(home_assistant, "definition", entity_id=ORPHAN)["result"]
+    assert "state: \"{{ states('sensor.flow_temperature') | float" in orphan
+    assert "state: |\n      {% set rise = states('sensor.flow_temperature') | float - 20 %}\n" in definition
+    unknown = command(home_assistant, "definition", entity_id="sensor.none")
+    assert "is sensor.none" in unknown["error"]["message"]
+
+
+def test_inputs_without_a_value_are_named(home_assistant):
+    failed = run_to_its_end(home_assistant, "preview", entity_id=ORPHAN)[-1]
+    assert (failed["status"], failed["missing_inputs"]) == ("failed", ["input_number.removed"])
+
+    held = run_to_its_end(home_assistant, "preview", entity_id=ORPHAN, settings={"input_number.removed": "2"})[-1]
+    assert held["result"]["charts"]["mean"][0][2] == pytest.approx(60)
+
+
+@pytest.mark.parametrize("name, fields", [
+    ("subscribe", {}), ("definition", {"entity_id": HEAT}), ("preview", {"entity_id": HEAT}), ("write", {"preview": "1"}),
+    ("undo", {"backup": "backup.jsonl"}),
+])
+def test_only_administrators_can_use_the_page(home_assistant, name, fields):
+    reply = command(home_assistant, name, home_assistant.user_token, **fields)
+    assert reply["error"]["code"] == "unauthorized"
+
+
+@pytest.fixture(scope="module")
+def browser():
+    with sync_playwright() as playwright:
+        installed = {"executable_path": path} if (path := os.environ.get("CHROMIUM")) else {"channel": "chrome"}
+        with playwright.chromium.launch(args=["--no-proxy-server"], **installed) as browser:
+            yield browser
+
+
+@pytest.fixture
+def page(home_assistant, browser):
+    context = browser.new_context(locale="en-GB", timezone_id=TIME_ZONE, viewport={"width": 1280, "height": 1000})
+    tokens = {
+        "access_token": home_assistant.admin_token, "token_type": "Bearer", "expires_in": 1800, "refresh_token": "none",
+        "hassUrl": home_assistant.url, "clientId": f"{home_assistant.url}/",
+        "expires": (datetime.now().timestamp() + 1700) * 1000,
+    }
+    context.add_init_script(f"localStorage.setItem('hassTokens', JSON.stringify({json.dumps(tokens)}))")
+    page = context.new_page()
+    page.set_default_timeout(10_000)
+    # Home Assistant asks whether to keep the port the test chose
+    page.add_locator_handler(
+        page.get_by_role("button", name="Confirm", exact=True), lambda confirm: confirm.click(), times=1
+    )
+    page.goto(f"{home_assistant.url}/history-rewriter")
+    yield page.locator("history-rewriter-page")
+    context.close()
+
+
+def choose_sensor(page, name):
+    page.locator("ha-entity-picker").first.click()
+    page.page.get_by_text(name, exact=True).last.click()
+
+
+def preview(page, name):
+    """Waits for the result, as the page shows the run before until this one starts."""
+    page.locator("#preview").click()
+    expect(page.get_by_text(f"Preview of {name}: nothing written yet")).to_be_visible(timeout=10_000)
+
+
+def test_a_changed_sensors_history_is_fixed_and_undone_on_the_page(home_assistant, page):
+    choose_sensor(page, "Heat output")
+    expect(page.locator("#definition")).to_contain_text("{{ rise * 14 }}")
+    page.locator("#preview").click()
+    expect(page.locator(".difference")).to_have_text("30 of 48 hours differ, by up to 156 W.")
+    expect(page.locator("ha-chart-base canvas").first).to_be_visible()
+
+    page.locator("#write").click()
+    expect(page.get_by_text("Write to history: replace 48 hours?")).to_be_visible()
+    page.locator("#confirm").click()
+    expect(page.get_by_text("The history of Heat output is written.")).to_be_visible()
+    assert hourly_means(home_assistant) == pytest.approx(RECALCULATED)
+
+    page.page.reload()
+    page.locator("#undo").click()
+    expect(page.get_by_text("Undone: the history is back as it was.")).to_be_visible()
+    assert hourly_means(home_assistant) == pytest.approx(RECORDED)
+
+
+def test_a_total_whose_running_total_alone_is_wrong_shows_a_difference(page):
+    choose_sensor(page, "Heat supplied")
+    preview(page, "Heat supplied")
+    expect(page.locator(".difference")).to_have_text([
+        "No difference in 48 hours.", "47 of 48 hours differ, by up to 47 kWh.",
+    ])
+
+
+def test_hours_that_would_be_cleared_count_as_differences(page):
+    choose_sensor(page, "Warm flow")
+    preview(page, "Warm flow")
+    expect(page.locator(".difference")).to_have_text(
+        "18 of 48 hours differ. Recorded but not recalculated: 18 hours."
+    )
+
+
+def test_the_page_asks_for_a_missing_inputs_value(page):
+    choose_sensor(page, "Orphan")
+    page.locator("#preview").click()
+    expect(page.get_by_text("which Home Assistant has no value for")).to_be_visible()
+    page.locator("ha-selector-text input").fill("2")
+    preview(page, "Orphan")
+    expect(page.locator(".difference")).to_contain_text("48 of 48 hours differ")
+
+    choose_sensor(page, "Heat output")
+    expect(page.locator("#definition")).to_contain_text("{{ rise * 14 }}")
+    expect(page.locator("ha-selector-text")).to_have_count(0)
+
+
+def test_a_preview_of_other_fields_cant_be_written(page):
+    choose_sensor(page, "Heat output")
+    preview(page, "Heat output")
+    expect(page.locator("#write")).to_be_visible()
+    page.get_by_text("Try a different one").click()
+    expect(page.locator("ha-code-editor")).to_be_visible()
+    expect(page.locator("#write")).to_have_count(0)
+    expect(page.get_by_text("Preview again to write.")).to_be_visible()
+
+
+def test_part_of_the_history_can_be_written(page):
+    choose_sensor(page, "Heat output")
+    page.get_by_text("Part of it").click()
+    start = HOURS[-1].astimezone(ZoneInfo(TIME_ZONE))
+    choose_date(page, start)
+    hour_field = page.locator("ha-time-input input").first
+    hour_field.press("Control+a")
+    hour_field.press_sequentially(str(start.hour))
+    hour_field.press("Tab")
+    expect(hour_field).to_have_value(str(start.hour))
+    page.locator("#preview").click()
+    expect(page.locator(".difference")).to_have_text("No difference in 1 hour.")
+    expect(page.locator("#write")).to_be_visible()
+
+
+def choose_date(page, date):
+    """In the first date field, whose calendar opens on this month."""
+    page.locator("ha-date-input").first.click()
+    calendar = page.page.locator("ha-dialog-date-picker")
+    if date.month != datetime.now(date.tzinfo).month:
+        calendar.locator("[slot=previous]").click()
+    calendar.locator("calendar-month").get_by_text(str(date.day), exact=True).click()
+    calendar.get_by_text("OK", exact=True).click()
+    # It takes the focus back until it has closed
+    expect(calendar.locator("calendar-month")).to_be_hidden()

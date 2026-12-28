@@ -74,8 +74,11 @@ def main():
         replay = {"backtest": _backtest, "rewrite": _plan_rewrite}[request["action"]]
         pipe.send({"type": "result", "result": replay(pipe, request)})
     except MissingInputError as error:
-        pipe.send({"type": "error", "error": f"No statistics, setting or current state for "
-                                             f"{', '.join(error.entity_ids)}: give each a state in settings"})
+        pipe.send({
+            "type": "error", "missing_inputs": list(error.entity_ids),
+            "error": f"No statistics, setting or current state for {', '.join(error.entity_ids)}: "
+                     "give each a state in settings",
+        })
     except (BacktestError, RewriteError, UnknownStatisticError, yaml.YAMLError) as error:
         pipe.send({"type": "error", "error": str(error)})
 
@@ -95,7 +98,9 @@ def _plan_rewrite(pipe: Pipe, request: dict) -> dict:
     ]
     plan = plan_rewrite(pipe, template, start, end if request["end"] else None, derived=derived, **options)
     return {
-        "summary": plan.backtest.summary, "report": plan.backtest.html_report(), "plan": plan_to_json(plan),
+        "summary": plan.backtest.summary, "report": plan.backtest.html_report(), "charts": plan.backtest.charts(),
+        "unit": pipe.get_statistics_metadata(plan.target.statistic_id)["statistics_unit_of_measurement"],
+        "plan": plan_to_json(plan),
     }
 
 
@@ -104,7 +109,8 @@ def _inputs(pipe: Pipe, request: dict, compare_with: str | None = None) -> tuple
     template = request["template"]
     if template is not None:
         template = template if isinstance(template, str) else json.dumps(template)
-        _require_unrendered(template, request["sensor"])
+        if request["from_action"]:
+            _require_unrendered(template, request["sensor"])
     template, start, end = replay_inputs(
         pipe, Path(request["config_dir"]), request["sensor"], template,
         _time(request["start"], time_zone), _time(request["end"], time_zone), compare_with,

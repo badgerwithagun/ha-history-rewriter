@@ -16,4 +16,6 @@ The package in `src/ha_history_rewriter` holds what the command line and the int
 
 The tests run against a fake Home Assistant WebSocket server (`tests/fake_home_assistant.py`) and temporary SQLite databases with the recorder's tables (`tests/recorder_tables.py`). GitHub Actions runs them on Python 3.14 for every pull request.
 
+`tests/test_page.py` also opens the sidebar page (`page.js`, which has no build step) in the Chrome installed on your machine. To use another Chromium, put its path in the `CHROMIUM` environment variable. The page is built from Home Assistant's own elements, which can change in any release, so run these tests when you update the pinned `homeassistant` and `home-assistant-frontend`.
+
 `tests/test_integration*.py` run a real Home Assistant with its own recorder. The integration writes to the recorder's tables directly, so it refuses a database schema version that isn't in `TESTED_SCHEMA_VERSIONS` in `custom_components/history_rewriter/recorder_runs.py`. When a Home Assistant release raises the version, update the pinned `homeassistant`, run those tests, then add the version.
