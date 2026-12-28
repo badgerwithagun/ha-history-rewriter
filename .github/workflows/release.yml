@@ -1,41 +1,24 @@
 name: Release
 
 on:
-  workflow_dispatch:
-    inputs:
-      version:
-        description: Version to release, such as 0.2.0
-        required: true
+  release:
+    types: [published]
 
 permissions:
   contents: write
 
 env:
-  VERSION: ${{ inputs.version }}
+  TAG: ${{ github.event.release.tag_name }}
   GH_TOKEN: ${{ github.token }}
 
 jobs:
-  release:
-    if: github.ref == 'refs/heads/main'
+  attach-zip:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check the version
-        run: |
-          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::$VERSION isn't a version such as 0.2.0"
-            exit 1
-          fi
-          if gh release view "v$VERSION" > /dev/null 2>&1; then
-            echo "::error::v$VERSION is already released"
-            exit 1
-          fi
-
       - name: Set the version
-        run: |
-          sed -i "s/^version = .*/version = \"$VERSION\"/" pyproject.toml
-          sed -i "s/\"version\": .*/\"version\": \"$VERSION\"/" custom_components/history_rewriter/manifest.json
+        run: scripts/set_version.sh "$TAG"
 
       - uses: astral-sh/setup-uv@v6
         with:
@@ -50,16 +33,22 @@ jobs:
       - name: Test
         run: pytest
 
-      # Nothing to commit if the files already hold the version
+      - name: Attach the zip
+        run: gh release upload "$TAG" "$(python scripts/build_integration_zip.py "$RUNNER_TEMP")" --clobber
+
+  # The release's tag stays on the commit it was made from, so main records the version afterwards
+  record-version:
+    needs: attach-zip
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
       - name: Commit the version
         run: |
+          scripts/set_version.sh "$TAG"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git diff --quiet || git commit -am "Release $VERSION"
-          git push origin HEAD:main
-
-      # The zip is attached before the release is published, so the Marketplace never sees one without it
-      - name: Release
-        run: |
-          zip=$(python scripts/build_integration_zip.py "$RUNNER_TEMP")
-          gh release create "v$VERSION" "$zip" --target "$(git rev-parse HEAD)" --generate-notes
+          git diff --quiet || git commit -am "Set version to ${TAG#v}"
+          git push origin main
