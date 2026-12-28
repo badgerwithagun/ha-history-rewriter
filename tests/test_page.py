@@ -258,6 +258,12 @@ def choose_sensor(page, name):
     page.page.get_by_text(name, exact=True).last.click()
 
 
+def preview(page, name):
+    """Waits for the result, as the page shows the run before until this one starts."""
+    page.locator("#preview").click()
+    expect(page.get_by_text(f"Preview of {name}: nothing written yet")).to_be_visible(timeout=10_000)
+
+
 def test_a_changed_sensors_history_is_fixed_and_undone_on_the_page(home_assistant, page):
     choose_sensor(page, "Heat output")
     expect(page.locator("#definition")).to_contain_text("{{ rise * 14 }}")
@@ -279,7 +285,7 @@ def test_a_changed_sensors_history_is_fixed_and_undone_on_the_page(home_assistan
 
 def test_a_total_whose_running_total_alone_is_wrong_shows_a_difference(page):
     choose_sensor(page, "Heat supplied")
-    page.locator("#preview").click()
+    preview(page, "Heat supplied")
     expect(page.locator(".difference")).to_have_text([
         "No difference in 48 hours.", "47 of 48 hours differ, by up to 47 kWh.",
     ])
@@ -287,7 +293,7 @@ def test_a_total_whose_running_total_alone_is_wrong_shows_a_difference(page):
 
 def test_hours_that_would_be_cleared_count_as_differences(page):
     choose_sensor(page, "Warm flow")
-    page.locator("#preview").click()
+    preview(page, "Warm flow")
     expect(page.locator(".difference")).to_have_text(
         "18 of 48 hours differ. Recorded but not recalculated: 18 hours."
     )
@@ -298,7 +304,7 @@ def test_the_page_asks_for_a_missing_inputs_value(page):
     page.locator("#preview").click()
     expect(page.get_by_text("which Home Assistant has no value for")).to_be_visible()
     page.locator("ha-selector-text input").fill("2")
-    page.locator("#preview").click()
+    preview(page, "Orphan")
     expect(page.locator(".difference")).to_contain_text("48 of 48 hours differ")
 
     choose_sensor(page, "Heat output")
@@ -308,7 +314,7 @@ def test_the_page_asks_for_a_missing_inputs_value(page):
 
 def test_a_preview_of_other_fields_cant_be_written(page):
     choose_sensor(page, "Heat output")
-    page.locator("#preview").click()
+    preview(page, "Heat output")
     expect(page.locator("#write")).to_be_visible()
     page.get_by_text("Try a different one").click()
     expect(page.locator("ha-code-editor")).to_be_visible()
