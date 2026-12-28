@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
-from .reader import HistoryReader
+from .reader import HistoryReader, UnknownStatisticError
 from .recorder import RecorderDatabase, RecorderError, first_whole_hour, open_database, restore_snapshot
 
 if TYPE_CHECKING:
@@ -53,9 +53,16 @@ def export_statistic(
     """The statistic's hourly rows, as a backup.
 
     With the recorder's database, its 5-minute rows and its entity's recorded states go in the backup's recorder.
+    An entity with recorded states and no statistics, such as a binary sensor, gets a backup of its states alone:
+    metadata null and no rows.
     """
     exported_at = datetime.now(timezone.utc)
-    ha_metadata, rows = read_statistic(client, statistic_id, period_start, period_end)
+    try:
+        ha_metadata, rows = read_statistic(client, statistic_id, period_start, period_end)
+    except UnknownStatisticError:
+        if recorder is None:
+            raise
+        return _states_only_backup(client, statistic_id, exported_at, period_start, period_end, recorder)
     backup = {
         "statistic_id": statistic_id,
         "exported_at": exported_at.isoformat(),
@@ -75,6 +82,34 @@ def export_statistic(
     if recorder is not None:
         backup["recorder"] = open_database(recorder).snapshot(statistic_id, period_start, period_end).to_json()
     return backup
+
+
+def _states_only_backup(
+    client: HomeAssistantClient,
+    entity_id: str,
+    exported_at: datetime,
+    period_start: datetime,
+    period_end: datetime,
+    recorder: Path | RecorderDatabase,
+) -> dict:
+    snapshot = open_database(recorder).snapshot(entity_id, period_start, period_end)
+    if not snapshot.states and open_database(recorder).last_state_before(entity_id, period_end) is None:
+        raise UnknownStatisticError(f"No statistics or recorded states found for {entity_id}")
+    return {
+        "statistic_id": entity_id,
+        "exported_at": exported_at.isoformat(),
+        "ha_version": client.ha_version,
+        "metadata": None,
+        "period_start": period_start.isoformat(),
+        "period_end": period_end.isoformat(),
+        "rows": [],
+        "recorder": snapshot.to_json(),
+    }
+
+
+def is_states_only(backup: dict) -> bool:
+    """A backup of an entity's recorded states alone: it has no statistics."""
+    return backup.get("metadata") is None
 
 
 @dataclass
@@ -182,13 +217,20 @@ def restore(
     """Replaces the backup's period with its rows, so hours it had no row for end up empty.
 
     With the recorder's database, the period's 5-minute rows and recorded states are put back from the backup too.
+    A backup of recorded states alone (is_states_only) needs the recorder's database, and puts back only those.
     The log entry is appended to log_file, if given, and returned.
     """
+    states_only = is_states_only(backup)
+    if states_only and recorder is None:
+        raise RecorderError(f"{backup_id(backup)} holds only recorded states: restore it with the recorder's database")
     if recorder is not None and "recorder" not in backup:
         raise RecorderError(f"{backup_id(backup)} was exported without the recorder's database")
-    replace_period(client, backup)
-    if recorder is not None:
-        restore_snapshot(recorder, backup["recorder"], cleared_until=datetime.fromisoformat(backup["period_end"]))
+    if states_only:
+        restore_snapshot(recorder, backup["recorder"])
+    else:
+        replace_period(client, backup)
+        if recorder is not None:
+            restore_snapshot(recorder, backup["recorder"], cleared_until=datetime.fromisoformat(backup["period_end"]))
     log_entry = {
         "time": datetime.now(timezone.utc).isoformat(),
         "action": "restore",
@@ -198,7 +240,9 @@ def restore(
         "row_count": len(backup["rows"]),
         "backup": backup_id(backup),
     }
-    if backup["metadata"]["name"] is None and client.names_unnamed_statistics:
+    if states_only:
+        log_entry["states_only"] = True
+    elif backup["metadata"]["name"] is None and client.names_unnamed_statistics:
         log_entry["name_changed"] = {"from": None, "to": backup["statistic_id"]}
     if log_file is not None:
         append_to_log(log_file, log_entry)

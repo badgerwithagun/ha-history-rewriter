@@ -5,6 +5,7 @@ import pytest
 
 from ha_history_rewriter import HomeAssistantClient
 from ha_history_rewriter.backup import export_statistic, restore
+from ha_history_rewriter.reader import UnknownStatisticError
 from ha_history_rewriter.recorder import RecorderDatabase, RecorderError, Snapshot
 from ha_history_rewriter.rewrite import RewriteError, UndoError
 from recorder_tables import clear_like_home_assistant, make_recorder, recorded
@@ -164,6 +165,78 @@ def test_restore_refuses_a_backup_exported_without_the_recorder(home_assistant, 
         backup = export_statistic(client, "sensor.distance_millimetres", utc(2026, 11, 27, 9), utc(2026, 11, 27, 11))
         with pytest.raises(RecorderError, match="without the recorder"):
             restore(client, backup, recorder=millimetres)
+
+
+@pytest.fixture
+def calling(tmp_path):
+    """A binary sensor's recorded states, with no statistics: off, a false on from 09:06 to 09:07, off again."""
+    return make_recorder(
+        tmp_path / "home-assistant_v2.db",
+        [("binary_sensor.calling", at(8, 30), "off"), ("binary_sensor.calling", at(9, 6, 44), "on"),
+         ("binary_sensor.calling", at(9, 7, 10), "off"), ("binary_sensor.calling", at(10, 30), "on")],
+        [],
+    )
+
+
+def test_an_entity_without_statistics_is_exported_with_its_recorded_states_alone(home_assistant, calling):
+    with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
+        backup = export_statistic(client, "binary_sensor.calling", utc(2026, 11, 27, 9), utc(2026, 11, 27, 10), calling)
+    assert backup["metadata"] is None
+    assert backup["rows"] == []
+    assert [state["state"] for state in backup["recorder"]["states"]] == ["on", "off"]
+
+
+def test_a_states_only_backup_restores_the_states_as_they_were(home_assistant, calling):
+    before = recorded(calling)
+    with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
+        backup = export_statistic(client, "binary_sensor.calling", utc(2026, 11, 27, 9), utc(2026, 11, 27, 10), calling)
+        database = sqlite3.connect(calling)
+        database.execute("delete from states where state_id in (2, 3)")
+        database.commit()
+        log_entry = restore(client, backup, recorder=calling)
+    assert recorded(calling) == before
+    assert log_entry["states_only"] is True
+    assert log_entry["row_count"] == 0
+
+
+def test_an_edited_states_only_backup_removes_a_false_change(home_assistant, calling):
+    with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
+        backup = export_statistic(client, "binary_sensor.calling", utc(2026, 11, 27, 9), utc(2026, 11, 27, 10), calling)
+        backup["recorder"]["states"] = []
+        restore(client, backup, recorder=calling)
+    assert states_of(calling, 1) == [(at(8, 30), "off"), (at(10, 30), "on")]
+    states = {state["state_id"]: state for state in recorded(calling)[0]}
+    assert states[4]["old_state_id"] == 1
+
+
+def test_a_state_left_out_of_a_backup_has_the_next_one_linked_to_the_one_before(home_assistant, calling):
+    with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
+        backup = export_statistic(client, "binary_sensor.calling", utc(2026, 11, 27, 9), utc(2026, 11, 27, 10), calling)
+        backup["recorder"]["states"] = [state for state in backup["recorder"]["states"] if state["state"] != "on"]
+        restore(client, backup, recorder=calling)
+    assert states_of(calling, 1) == [(at(8, 30), "off"), (at(9, 7, 10), "off"), (at(10, 30), "on")]
+    states = {state["state_id"]: state for state in recorded(calling)[0]}
+    assert states[3]["old_state_id"] == 1
+    assert states[4]["old_state_id"] == 3
+
+
+def test_an_entity_without_statistics_needs_the_recorder_to_export(home_assistant, calling):
+    with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
+        with pytest.raises(UnknownStatisticError, match="No statistics found for binary_sensor.calling"):
+            export_statistic(client, "binary_sensor.calling", utc(2026, 11, 27, 9), utc(2026, 11, 27, 10))
+
+
+def test_an_entity_with_no_statistics_or_states_isnt_exported(home_assistant, calling):
+    with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
+        with pytest.raises(UnknownStatisticError, match="No statistics or recorded states found for binary_sensor.other"):
+            export_statistic(client, "binary_sensor.other", utc(2026, 11, 27, 9), utc(2026, 11, 27, 10), calling)
+
+
+def test_a_states_only_backup_needs_the_recorder_to_restore(home_assistant, calling):
+    with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
+        backup = export_statistic(client, "binary_sensor.calling", utc(2026, 11, 27, 9), utc(2026, 11, 27, 10), calling)
+        with pytest.raises(RecorderError, match="holds only recorded states"):
+            restore(client, backup)
 
 
 def test_rows_arent_written_until_home_assistant_has_cleared_them(tmp_path):

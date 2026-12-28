@@ -132,7 +132,8 @@ class RecorderDatabase:
 
         Rows and states with an id are put back whole under it; those without get a new one. 5-minute rows after the
         period, such as the recorder compiled while a run to now was replaying, carry on from its last sum.
-        The entity's latest state keeps its id: see _keeping_latest_id.
+        The entity's latest state keeps its id: see _keeping_latest_id. A state that pointed at one the snapshot leaves
+        out is linked to the state before it instead.
         Any hours the recorder has compiled from hours_from on are brought in line with their 5-minute rows.
         """
         started = time.monotonic()
@@ -149,6 +150,10 @@ class RecorderDatabase:
             )
             _put(self.connection, "statistics_short_term", snapshot.five_minute_rows)
             _put(self.connection, "states", states)
+            removed = {state_id for (state_id,) in state_ids} - {state.get("state_id") for state in states}
+            for state in states:
+                if state.get("state_id") is not None and state.get("old_state_id") in removed:
+                    self._link_to_state_before(state)
             if next_state and (next_state["old_state_id"],) in state_ids:
                 self._link_to_state_before(next_state)
             shift = _carry_sums_on(self.connection, current.five_minute_rows, snapshot.five_minute_rows, snapshot.end)

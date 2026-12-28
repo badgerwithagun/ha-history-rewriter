@@ -171,6 +171,16 @@ A backup is one line of JSON per statistic: `{statistic_id, exported_at, ha_vers
 
 `export` saves the whole history by default, from the statistic's first hour to now. With the recorder's database, which it finds in `--config-dir` by default, it also saves the period's 5-minute rows and recorded states. `restore --recorder-db` puts them back.
 
+An entity with recorded states and no statistics, such as a binary sensor, can be exported with the recorder's database and `--start`. Its backup holds its recorded states alone: `metadata` is null and `rows` is empty. `restore` needs `--recorder-db` for it, and puts back only those states. To correct an entity's recorded states, export the period, keep that file to undo with, edit the states in a copy, and restore the copy:
+
+```
+ha-history-rewriter export --sensor binary_sensor.my_sensor --start 2026-12-28T16:00:00Z --end 2026-12-28T17:00:00Z > before.json
+jq -c '.recorder.states |= map(select(.state_id != 1234))' before.json > edited.json
+ha-history-rewriter restore edited.json --recorder-db /config/home-assistant_v2.db --log-file bak/rewrites.jsonl
+```
+
+A state removed this way leaves the entity in the state before it until the next one, and a state that pointed at the removed one is linked to the one before it. `restore` changes nothing else: if the edit changes when the state last changed, set `last_changed_ts` in the later states of the copy too.
+
 Spook's import sets two limits on `restore`:
 
 - It takes `has_mean`, not `mean_type`, and imports a mean as an arithmetic mean, so statistics with a circular mean are refused.
@@ -326,7 +336,7 @@ ha-history-rewriter export --sensor ENTITY_ID [--start TIME] [--end TIME] [--con
 
 Writes a backup of a statistic's hourly rows over a period to standard output. Changes nothing.
 
-- `--sensor ENTITY_ID`: the statistic to back up, such as `sensor.my_sensor`. Required.
+- `--sensor ENTITY_ID`: the statistic to back up, such as `sensor.my_sensor`. An entity with no statistics is backed up by its recorded states alone, with `--recorder-db` and `--start`. Required.
 - `--start TIME`: ISO-8601 time the period starts. UTC if it has no offset. Default: the statistic's first hour.
 - `--end TIME`: ISO-8601 time the period ends, exclusive. UTC if it has no offset. Default: now.
 - `--config-dir PATH`: Home Assistant's config folder, where the recorder's database is found. Default: `$HA_CONFIG_DIR`, or `/config`.
@@ -342,7 +352,7 @@ Replaces each backup's period with its rows. Hours the backup has no row for end
 
 - `BACKUP_FILE`: backups, as `export` or `--backup` wrote them. Default: standard input. `-` also reads standard input.
 - `--log-file FILE`: appends a log entry for each backup restored. Default: no log.
-- `--recorder-db PATH`: the recorder's `home-assistant_v2.db`. Puts back the 5-minute rows and recorded states the backup holds. Refuses a backup without them.
+- `--recorder-db PATH`: the recorder's `home-assistant_v2.db`. Puts back the 5-minute rows and recorded states the backup holds. Refuses a backup without them. Required for a backup of recorded states alone.
 
 ## ha-history-rewriter backtest
 
