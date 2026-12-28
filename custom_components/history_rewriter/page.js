@@ -609,12 +609,35 @@ class RecalculateTab extends PreviewedTab {
   }
 }
 
+/** The decimal mark of Home Assistant's number format. */
+const decimalMarkOf = ({ language, number_format: format } = {}) => {
+  const mark = { comma_decimal: ".", quote_decimal: ".", decimal_comma: ",", space_comma: "," }[format];
+  const formatter = new Intl.NumberFormat(format === "language" ? language : undefined);
+  return mark ?? formatter.formatToParts(0.5).find(({ type }) => type === "decimal").value;
+};
+
+/** A number as a spreadsheet shows it, such as 1,234.5 or 1.234,5. NaN if it isn't one. */
+function shownNumber(cell, decimalMark) {
+  const text = (cell ?? "").replace(/[\s'’]/g, "");
+  const marks = [...text].filter((character) => character === "," || character === ".");
+  const last = marks.at(-1);
+  // One mark before three digits, as in 1,000, can be either
+  const isEither = marks.length === 1 && /^[-+]?[1-9]\d{0,2}[,.]\d{3}$/.test(text);
+  const isRepeated = marks.length > 1 && marks.every((mark) => mark === last);
+  const decimal = isEither ? decimalMark : isRepeated ? undefined : last;
+  const [whole, fraction] = decimal ? text.split(decimal) : [text];
+  if (/[,.]/.test(whole) && !/^[-+]?\d{1,3}([,.]\d{3})+$/.test(whole)) return NaN;
+  const plain = whole.replace(/[,.]/g, "") + (fraction === undefined ? "" : `.${fraction}`);
+  return plain ? Number(plain) : NaN;
+}
+
 class RemapTab extends PreviewedTab {
   name = "remap";
   title = "Remap";
   previewCommand = "preview_remap";
   sums = [];
   points = [{}, {}];
+  unreadLines = [];
 
   get isReady() {
     return Boolean(this.statisticId);
@@ -638,7 +661,7 @@ class RemapTab extends PreviewedTab {
     this.statisticId = inputs.statistic_id;
     this.sums = inputs.sums ?? [];
     this.period = new Period(inputs);
-    this.points = this.pointsIn(inputs.table);
+    this.points = this.pointsIn(inputs.table).points;
     this.showForm();
   }
 
@@ -659,14 +682,20 @@ class RemapTab extends PreviewedTab {
     return whole.length < 2 ? "The table needs at least two rows, each an old value and its new one." : null;
   }
 
-  /** Two numbers on each line, as a spreadsheet copies them or as CSV. Other lines, such as headings, are left out. */
+  /** Two numbers on each line, as a spreadsheet copies them or as CSV. Headings hold no numbers. */
   pointsIn(text) {
     const separator = ["\t", ";"].find((candidate) => text.includes(candidate));
-    const number = (cell) => (cell?.trim() ? Number(separator ? cell.trim().replace(",", ".") : cell) : NaN);
-    return text.split(/\r?\n/)
-      .map((line) => line.split(separator ?? ",").map(number))
-      .filter(([old, converted]) => Number.isFinite(old) && Number.isFinite(converted))
-      .map(([old, converted]) => ({ old, new: converted }));
+    const decimalMark = decimalMarkOf(this.hass.locale);
+    const number = (cell) => (separator ? shownNumber(cell, decimalMark) : cell?.trim() ? Number(cell) : NaN);
+    const points = [];
+    const unreadLines = [];
+    for (const line of text.split(/\r?\n/)) {
+      const cells = line.split(separator ?? ",");
+      const [old, converted] = cells.map(number);
+      if (Number.isFinite(old) && Number.isFinite(converted)) points.push({ old, new: converted });
+      else if (cells.some((cell) => /^\W*\d/.test(cell))) unreadLines.push(line);
+    }
+    return { points, unreadLines };
   }
 
   formFields() {
@@ -691,16 +720,18 @@ class RemapTab extends PreviewedTab {
         number("Old value", point, "old"), number("New value", point, "new"))));
     rows.addEventListener("paste", (event) => {
       const pasted = this.pointsIn(event.clipboardData.getData("text"));
-      if (!pasted.length) return;
+      if (!pasted.points.length) return;
       event.preventDefault();
       event.stopPropagation();
-      this.points = pasted;
+      ({ points: this.points, unreadLines: this.unreadLines } = pasted);
       this.changed(true);
     }, true);
     return [
       element("h2", {}, "Old values and their new ones"),
       element("div", { className: "note" }, "You can paste two columns from a spreadsheet into any of these."),
       rows,
+      ...(this.unreadLines.length ? [alertOf("warning", "Left out of what you pasted, as each needs two numbers: " +
+        this.unreadLines.map((line) => line.trim().replace(/\s+/g, " ")).join("; "))] : []),
       element("div", { className: "buttons" },
         this.button("Add a row", () => { this.points.push({}); this.changed(true); }, { appearance: "plain" })),
     ];

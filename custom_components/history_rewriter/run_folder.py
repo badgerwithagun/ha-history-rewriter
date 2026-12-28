@@ -6,8 +6,9 @@ The files are the command line's: either can undo the other's runs.
 import logging
 import os
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 
 from .ha_history_rewriter.backup import (
@@ -26,6 +27,8 @@ _LOGGER = logging.getLogger(__name__)
 LOG_NAME = "rewrites.jsonl"
 NAMES_SHOWN = 5
 BACKUP_FIELDS = {"statistic_id", "exported_at", "metadata", "period_start", "period_end", "rows"}
+_being_written: set[Path] = set()
+"""Listing the backups goes on during a run, whose own backup can't be read yet."""
 
 
 @dataclass(frozen=True)
@@ -33,7 +36,7 @@ class BackupFile:
     name: str
     made_at: str | None = None
     statistics: list[dict] = field(default_factory=list)
-    """The backup_counts of each, as a file can hold too much history to keep many of."""
+    """The backup_counts of each."""
     made_by: str | None = None
     """rewrite or remap. None for an export, or what a restore replaced."""
     undone: bool = False
@@ -128,20 +131,20 @@ class RunFolder:
         names = self._names()
         files = []
         for name in names[:count]:
-            try:
-                backups = self._backups(name)
-            except (RewriteError, UnreadableFileError) as error:
-                files.append(BackupFile(name, error=str(error)))
-            else:
-                made_by, undone = run_of(entries, backups[0])
-                counts = [backup_counts(backup) for backup in backups]
-                files.append(BackupFile(name, backups[0]["exported_at"], counts, made_by, undone))
+            stat = (self._path / name).stat()
+            file = _summary(self._path / name, stat.st_mtime_ns, stat.st_size)
+            if file.error is None:
+                made_by, undone = run_of(entries, file.statistics[0] | {"exported_at": file.made_at})
+                file = replace(file, made_by=made_by, undone=undone)
+            files.append(file)
         return files, len(names)
 
     def _names(self) -> list[str]:
         """The files that may be backups, newest first."""
-        files = sorted(self._path.glob("*.json*"), key=lambda file: file.stat().st_mtime, reverse=True)
-        return [file.name for file in files if file.name != LOG_NAME]
+        files = [
+            file for file in self._path.glob("*.json*") if file.name != LOG_NAME and file not in _being_written
+        ]
+        return [file.name for file in sorted(files, key=lambda file: file.stat().st_mtime, reverse=True)]
 
     @property
     def _log(self) -> Path:
@@ -208,12 +211,16 @@ class RunFolder:
         """Removed if the run fails, as nothing was written."""
         self._path.mkdir(parents=True, exist_ok=True)
         path = self._path / f"{statistic_id}_{datetime.now(timezone.utc):%Y%m%dT%H%M%S%f}Z.jsonl"
-        with path.open("x") as stream:
-            try:
-                yield path.name, stream
-            except BaseException:
-                path.unlink()
-                raise
+        _being_written.add(path)
+        try:
+            with path.open("x") as stream:
+                try:
+                    yield path.name, stream
+                except BaseException:
+                    path.unlink()
+                    raise
+        finally:
+            _being_written.discard(path)
 
     def _backups(self, name: str) -> list[dict]:
         path = self._path / name
@@ -223,16 +230,30 @@ class RunFolder:
                 f"There is no backup {name} in {self._path}"
                 + (f". The newest are {', '.join(names)}" if names else ", which has none")
             )
-        try:
-            backups = read_backups(path.read_text())
-        except ValueError as error:
-            raise UnreadableFileError(f"{path} isn't a backup: {error}") from error
-        if not backups:
-            raise RewriteError(f"{path} holds no backups")
-        for backup in backups:
-            if not isinstance(backup, dict) or not BACKUP_FIELDS <= backup.keys():
-                raise UnreadableFileError(f"{path} isn't a backup: each needs {', '.join(sorted(BACKUP_FIELDS))}")
-        return backups
+        return _read_file(path)
+
+
+def _read_file(path: Path) -> list[dict]:
+    try:
+        backups = read_backups(path.read_text())
+    except ValueError as error:
+        raise UnreadableFileError(f"{path} isn't a backup: {error}") from error
+    if not backups:
+        raise RewriteError(f"{path} holds no backups")
+    for backup in backups:
+        if not isinstance(backup, dict) or not BACKUP_FIELDS <= backup.keys():
+            raise UnreadableFileError(f"{path} isn't a backup: each needs {', '.join(sorted(BACKUP_FIELDS))}")
+    return backups
+
+
+@lru_cache(maxsize=1000)
+def _summary(path: Path, _modified: int, _size: int) -> BackupFile:
+    """Kept until the file changes, as reading all its history takes long. Without the run that made it."""
+    try:
+        backups = _read_file(path)
+    except (RewriteError, UnreadableFileError) as error:
+        return BackupFile(path.name, error=str(error))
+    return BackupFile(path.name, backups[0]["exported_at"], [backup_counts(backup) for backup in backups])
 
 
 def backup_counts(backup: dict) -> dict:

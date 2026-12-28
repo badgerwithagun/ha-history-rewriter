@@ -494,16 +494,32 @@ def test_a_sensor_is_remapped_and_undone_on_the_page(home_assistant, page):
     assert hourly_means(home_assistant, DIAL) == TURNS
 
 
-@pytest.mark.parametrize("copied", ["Old\tNew\n0\t0,5\n20\t30\n40\t80\n", "old,new\n0,0.5\n20,30\n40,80"])
-def test_a_table_can_be_pasted(page, copied):
+def paste_table(page, copied):
     page.get_by_role("tab", name="Remap").click()
     page.locator("#table input").first.evaluate("""(field, text) => {
         const clipboardData = new DataTransfer();
         clipboardData.setData("text", text);
         field.dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, composed: true, cancelable: true }));
     }""", copied)
-    expect(page.locator("#table input")).to_have_count(6)
-    assert [field.input_value() for field in page.locator("#table input").all()] == ["0", "0.5", "20", "30", "40", "80"]
+
+
+@pytest.mark.parametrize("copied, values", [
+    ("Old\tNew\n0\t0,5\n20\t30\n", ["0", "0.5", "20", "30"]),
+    ("old,new\n0,0.5\n20,30", ["0", "0.5", "20", "30"]),
+    ("-1,000\t2,500\n1,234.5\t1,234,567", ["-1000", "2500", "1234.5", "1234567"]),
+    ("0,125\t1.234,5\n1 000,5\t1.234.567", ["0.125", "1234.5", "1000.5", "1234567"]),
+])
+def test_a_table_can_be_pasted(page, copied, values):
+    paste_table(page, copied)
+    expect(page.locator("#table input").last).to_have_value(values[-1])
+    assert [field.input_value() for field in page.locator("#table input").all()] == values
+    expect(page.get_by_text("Left out of what you pasted")).to_have_count(0)
+
+
+def test_pasted_lines_without_two_numbers_are_named(page):
+    paste_table(page, "Old\tNew\n0\t0\n5\tunknown\n1,23.4\t6\n40\t80\n")
+    expect(page.get_by_text("Left out of what you pasted")).to_contain_text("5 unknown; 1,23.4 6")
+    expect(page.locator("#table input")).to_have_count(4)
 
 
 def test_a_preview_followed_by_a_run_in_another_tab_cant_be_written(page):

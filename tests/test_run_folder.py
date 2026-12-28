@@ -13,8 +13,9 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool, StaticPool
 
+from history_rewriter import run_folder as run_folder_module
 from history_rewriter.ha_history_rewriter.backup import (
-    UnreadableFileError, UnsupportedStatisticError, export_statistic, write_backup,
+    UnreadableFileError, UnsupportedStatisticError, export_statistic, read_backups, write_backup,
 )
 from history_rewriter.ha_history_rewriter.rewrite import ReplayedStates, RewriteError, RewritePlan, StatisticPlan
 from history_rewriter.run_folder import RunFolder
@@ -577,3 +578,29 @@ def test_a_dry_run_of_a_remap_gives_the_counts_of_the_write_and_leaves_no_trace(
 
     _, result = level_runs.remap(DOUBLE, LEVEL, NINE, ELEVEN, [USED])
     assert [dataclasses.replace(write, backup_id=None) for write in result.writes] == dry_run.writes
+
+
+def test_a_backup_still_being_written_isnt_listed(level_runs):
+    name, _ = level_runs.export(LEVEL)
+    with level_runs._new_backup(LEVEL) as (unfinished, stream):
+        stream.write('{"statistic_id"')
+        stream.flush()
+        assert [file.name for file in level_runs.newest(5)[0]] == [name]
+    assert [file.name for file in level_runs.newest(5)[0]] == [unfinished, name]
+
+
+def test_a_listed_backup_is_read_again_only_once_it_changes(level_runs, tmp_path, monkeypatch):
+    reads = []
+    monkeypatch.setattr(run_folder_module, "read_backups", lambda text: reads.append(text) or read_backups(text))
+    name, _ = level_runs.remap(DOUBLE, LEVEL, NINE, ELEVEN, [USED])
+    assert [level_runs.newest(5)[0][0].undone for _ in range(2)] == [False, False]
+    assert len(reads) == 1
+
+    level_runs.undo(name)
+    reads.clear()
+    [file], _ = level_runs.newest(5)
+    assert (file.made_by, file.undone, reads) == ("remap", True, [])
+
+    path = tmp_path / "runs" / name
+    path.write_text(path.read_text().splitlines()[0])
+    assert [len(file.statistics) for file in level_runs.newest(5)[0]] == [1]
