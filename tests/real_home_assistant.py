@@ -67,8 +67,18 @@ class RealHomeAssistant:
         for component in ("homeassistant", "http", "recorder", "websocket_api", "history", "config"):
             assert await async_setup_component(hass, component, config), component
         await hass.async_start()
+        await self._recorded()
+        self._stop_compiling_statistics()
         self.admin_token = await self._token("system-admin")
         self.user_token = await self._token("system-users")
+
+    def _stop_compiling_statistics(self):
+        """Every 5 minutes, which would add rows in the middle of a test."""
+        from homeassistant.components.recorder import get_instance
+
+        recorder = get_instance(self.hass)
+        recorder._periodic_listener()
+        recorder._periodic_listener = None
 
     async def _token(self, group: str) -> str:
         auth = self.hass.auth
@@ -103,19 +113,25 @@ class RealHomeAssistant:
         self.run(add())
 
     def record_states(self, entity_id: str, states: dict[datetime, str]):
-        from homeassistant.components.recorder import get_instance
-        from homeassistant.components.recorder.tasks import SynchronizeTask
-
         async def record():
             for at, state in states.items():
                 self.hass.states.async_set(entity_id, state, timestamp=at.timestamp())
-            await self.hass.async_block_till_done()
-            # The recorder's async_block_till_done doesn't wait for an event it has taken off its queue
-            committed = self._loop.create_future()
-            get_instance(self.hass).queue_task(SynchronizeTask(committed))
-            await committed
+            await self._recorded()
 
         self.run(record())
+
+    def wait_until_recorded(self):
+        self.run(self._recorded())
+
+    async def _recorded(self):
+        from homeassistant.components.recorder import get_instance
+        from homeassistant.components.recorder.tasks import SynchronizeTask
+
+        await self.hass.async_block_till_done()
+        # The recorder's async_block_till_done doesn't wait for an event it has taken off its queue
+        committed = self._loop.create_future()
+        get_instance(self.hass).queue_task(SynchronizeTask(committed))
+        await committed
 
     def request(self, path: str, content: dict | None = None, token: str | None = None) -> tuple[int, str]:
         """GET, or POST of content; path can be a whole URL."""

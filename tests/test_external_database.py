@@ -73,6 +73,7 @@ def home_assistant(tmp_path_factory, setup_log):
         home_assistant.record_states(LEVEL, {at: str(float(i)) for i, at in enumerate(RECENT)})
         add_five_minute_rows(home_assistant)
         home_assistant.run(set_up_template_sensors(home_assistant.hass))
+        home_assistant.wait_until_recorded()
         path = "/api/config/config_entries/flow"
         _, form = home_assistant.request(path, {"handler": "history_rewriter"}, home_assistant.admin_token)
         home_assistant.request(f"{path}/{json.loads(form)['flow_id']}", {}, home_assistant.admin_token)
@@ -131,18 +132,6 @@ def add_five_minute_rows(home_assistant):
         ])
 
     in_session(home_assistant, add)
-
-
-def commit(home_assistant):
-    from homeassistant.components.recorder import get_instance
-    from homeassistant.components.recorder.tasks import CommitTask
-
-    async def queued():
-        recorder = get_instance(home_assistant.hass)
-        recorder.queue_task(CommitTask())
-        await recorder.async_block_till_done()
-
-    home_assistant.run(queued())
 
 
 def rows(home_assistant, statistic_id, model_name, column) -> dict[float, float]:
@@ -272,11 +261,11 @@ def test_a_deleted_statistic_is_restored_from_sqlite_whatever_its_ids_mean_here(
     [other_entity] = in_session(home_assistant, lambda session: states_metadata_ids(session, LEVEL))
     deleted = "sensor.deleted_too"
     home_assistant.add_statistic(deleted, "mm", {hour: 5.0 for hour in HOURS})
-    commit(home_assistant)
+    home_assistant.wait_until_recorded()
     before = hourly(home_assistant, deleted)
     name = saved_with_states(home_assistant, "deleted.jsonl", deleted, states=[{"metadata_id": other_entity}])
     assert home_assistant.command({"type": "recorder/clear_statistics", "statistic_ids": [deleted]})["success"]
-    commit(home_assistant)
+    home_assistant.wait_until_recorded()
 
     run(home_assistant, "restore", backup=name)
     assert hourly(home_assistant, deleted) == before
@@ -312,12 +301,12 @@ def test_a_backup_made_on_sqlite_is_restored_without_its_states(home_assistant):
 def test_a_deleted_statistic_is_restored_and_can_be_taken_back(home_assistant):
     deleted = "sensor.deleted"
     home_assistant.add_statistic(deleted, "mm", {hour: 5.0 for hour in HOURS})
-    commit(home_assistant)
+    home_assistant.wait_until_recorded()
     before = hourly(home_assistant, deleted)
     assert len(before) == 48
     exported = run(home_assistant, "export", statistic_id=deleted)["backup"]
     assert home_assistant.command({"type": "recorder/clear_statistics", "statistic_ids": [deleted]})["success"]
-    commit(home_assistant)
+    home_assistant.wait_until_recorded()
     assert hourly(home_assistant, deleted) == {}
 
     replaced = run(home_assistant, "restore", backup=exported)["replaced"]
