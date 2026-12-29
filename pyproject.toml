@@ -12,7 +12,7 @@ dependencies = ["websockets>=13"]
 
 [project.optional-dependencies]
 # Rendering uses Home Assistant's own template engine: pin it to the production version.
-backtest = ["homeassistant==2026.12.1"]
+backtest = ["homeassistant==2026.12.3"]
 # After voluptuous is what Home Assistant's recorder and frontend install when they start, for the integration's tests.
 test = [
     "pytest>=8", "voluptuous>=0.13", "SQLAlchemy==2.1.9", "fnv-hash-fast==2.0.3", "psutil-home-assistant==0.0.1",
