@@ -215,12 +215,9 @@ class SessionWriter:
     def add_statistic(self, metadata: dict, metadata_id: int | None = None) -> int:
         """A backup from before backups held unit_class gets the one Home Assistant gives its unit."""
         table = StatisticsMeta.__table__
-        if metadata_id is not None and (
-            other := self._session.scalar(select(table.c.statistic_id).where(table.c.id == metadata_id))
-        ):
-            raise UnsupportedStatisticError(
-                f"{metadata['statistic_id']} can't be added back under its ID, {metadata_id}: {other} has it"
-            )
+        if metadata_id is not None and self.statistic_with_id(metadata_id) is not None:
+            # SQLite gives the newest statistic's ID to the next one added after it is deleted
+            metadata_id = None
         if "unit_class" in metadata:
             unit_class = metadata["unit_class"]
         else:

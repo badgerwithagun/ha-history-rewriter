@@ -328,21 +328,20 @@ def _holds(writer: SessionWriter, backup: dict, made_by_remap: bool) -> bool | N
 
 
 def _require_not_moved(writer: SessionWriter, backup: dict):
-    """A statistic is only added back from its own backup: its 5-minute rows and states belong to nothing else.
+    """A statistic is only added back from its own backup: its recorded states are no other entity's.
 
-    A backup without them can't be told apart.
+    Its 5-minute rows can't tell: another statistic may have been given its ID since. A backup without states can't
+    be told apart.
     """
     saved = backup.get("recorder")
     if saved is None or is_first_format(saved):
         return
     statistic_id = backup["statistic_id"]
-    others = {writer.statistic_with_id(row["metadata_id"]) for row in saved["five_minute_rows"]}
-    others |= {writer.entity_of_states(state["metadata_id"]) for state in saved["states"]}
+    others = {writer.entity_of_states(state["metadata_id"]) for state in saved["states"]}
     if others := sorted(other for other in others if other not in (None, statistic_id)):
         raise RewriteError(
-            f"{statistic_id} has no statistics to restore into, and the backup's 5-minute rows or states are "
-            f"{', '.join(others)}'s: it was moved from another sensor, or that one has the deleted statistic's ID. "
-            "Only a statistic's own backup adds it back"
+            f"{statistic_id} has no statistics to restore into, and the backup's states are {', '.join(others)}'s: "
+            "it was moved from another sensor. Only a statistic's own backup adds it back"
         )
 
 
