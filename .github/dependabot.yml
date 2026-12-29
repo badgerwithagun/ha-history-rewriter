@@ -1,0 +1,22 @@
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    # Only the exact pins move: a range such as pytest>=8 already allows new versions
+    versioning-strategy: increase-if-necessary
+    # Home Assistant decides these: change them with its own pin
+    ignore:
+      - dependency-name: home-assistant-frontend
+      - dependency-name: SQLAlchemy
+      - dependency-name: fnv-hash-fast
+      - dependency-name: psutil-home-assistant
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
