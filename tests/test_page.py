@@ -576,6 +576,17 @@ def test_a_sensor_is_exported_and_restored_on_the_page(home_assistant, page):
     assert hourly_means(home_assistant, DIAL) == TURNS
 
 
+def wait_for_backups_that_fit(page, in_one_line):
+    """Waits, as a resize takes a moment to hide the sidebar, and a newer list replaces the one shown."""
+    page.page.wait_for_function("""([page, inOneLine]) => {
+        const table = page.shadowRoot.querySelector(".backups table");
+        const exported = [...table.rows].find((row) => row.textContent.includes("Dial"));
+        const [name, period, made] = [...exported.cells].map((cell) => cell.getBoundingClientRect().y);
+        return (inOneLine ? name === period && period === made : name < period && period < made)
+            && table.scrollWidth <= table.parentElement.clientWidth;
+    }""", arg=[page.element_handle(), in_one_line])
+
+
 def test_backups_are_a_table_where_it_fits_and_flow_where_it_does_not(home_assistant, page, request):
     stray = Path(command(home_assistant, "backups", count=1)["result"]["folder"]) / f"sensor.{'long_name_' * 12}.json"
     stray.parent.mkdir(exist_ok=True)
@@ -583,20 +594,17 @@ def test_backups_are_a_table_where_it_fits_and_flow_where_it_does_not(home_assis
     request.addfinalizer(stray.unlink)
     run_to_its_end(home_assistant, "export", statistic_id=DIAL)
     page.get_by_role("tab", name="Backups").click()
-    table = page.locator(".backups table")
-    exported = table.locator("tr").filter(has_text="Dial").first
-    heading, [name, period, made] = table.locator("th").first, [exported.locator("td").nth(cell) for cell in range(3)]
+    heading = page.locator(".backups th").first
+    expect(page.locator(".backups tr").filter(has_text="Dial")).not_to_have_count(0)
     original = page.page.viewport_size
     try:
         page.page.set_viewport_size({"width": 1920, "height": 900})
         expect(heading).to_be_visible()
-        assert name.bounding_box()["y"] == period.bounding_box()["y"] == made.bounding_box()["y"]
-        assert table.evaluate("table => table.scrollWidth <= table.parentElement.clientWidth")
+        wait_for_backups_that_fit(page, in_one_line=True)
         for width in (1366, 390):
             page.page.set_viewport_size({"width": width, "height": 900})
             expect(heading).to_be_hidden()
-            assert name.bounding_box()["y"] < period.bounding_box()["y"] < made.bounding_box()["y"]
-            assert table.evaluate("table => table.scrollWidth <= table.parentElement.clientWidth")
+            wait_for_backups_that_fit(page, in_one_line=False)
     finally:
         page.page.set_viewport_size(original)
 
