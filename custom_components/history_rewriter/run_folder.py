@@ -343,10 +343,10 @@ def _require_not_moved(writer: SessionWriter, backup: dict):
     """A statistic is only added back from its own backup: its recorded states are no other entity's.
 
     Its 5-minute rows can't tell: another statistic may have been given its ID since. A backup without states can't
-    be told apart.
+    be told apart, nor one from SQLite in an external database, where its IDs can be anyone's.
     """
     saved = backup.get("recorder")
-    if saved is None or is_first_format(saved):
+    if saved is None or is_first_format(saved) or writer.tables is None:
         return
     statistic_id = backup["statistic_id"]
     others = {writer.entity_of_states(state["metadata_id"]) for state in saved["states"]}

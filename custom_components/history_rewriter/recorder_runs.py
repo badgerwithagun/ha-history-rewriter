@@ -63,11 +63,15 @@ class RunTask(RecorderTask):
             self.done.set_result(result)
 
 
+def uses_external_database(hass: HomeAssistant) -> bool:
+    return get_instance(hass).dialect_name != SupportedDialect.SQLITE
+
+
 def external_database_warning(hass: HomeAssistant) -> str | None:
     """What a run leaves out if the recorder isn't on SQLite."""
-    dialect = get_instance(hass).dialect_name
-    if dialect == SupportedDialect.SQLITE:
+    if not uses_external_database(hass):
         return None
+    dialect = get_instance(hass).dialect_name
     return (
         f"Home Assistant's recorder uses an external database ({DATABASE_NAMES.get(dialect, 'not SQLite')}), where "
         "History Rewriter changes only hourly statistics. Recorded states and 5-minute statistics, which Home Assistant "

@@ -167,7 +167,7 @@ If you have moved the recorder to MariaDB, MySQL or PostgreSQL, both the command
 | Backups | hold hourly statistics alone | the same |
 
 - **Command line:** don't give `--recorder-db`. A `home-assistant_v2.db` left in the config folder from before the move is ignored.
-- **Backups made on SQLite:** `restore` in the integration puts back their hourly statistics. It can't `undo` a run made on SQLite, or restore a backup of recorded states alone.
+- **Backups made on SQLite:** `restore` in the integration puts back their hourly statistics, and adds a statistic that isn't in the external database. It can't `undo` a run made on SQLite, or restore a backup of recorded states alone.
 
 # Operations supported
 

@@ -132,6 +132,18 @@ def add_five_minute_rows(home_assistant):
     in_session(home_assistant, add)
 
 
+def commit(home_assistant):
+    from homeassistant.components.recorder import get_instance
+    from homeassistant.components.recorder.tasks import CommitTask
+
+    async def queued():
+        recorder = get_instance(home_assistant.hass)
+        recorder.queue_task(CommitTask())
+        await recorder.async_block_till_done()
+
+    home_assistant.run(queued())
+
+
 def rows(home_assistant, statistic_id, model_name, column) -> dict[float, float]:
     from homeassistant.components.recorder import db_schema
 
@@ -258,13 +270,33 @@ def test_an_export_is_restored(home_assistant):
     assert_put_back(home_assistant, before)
 
 
-def saved_with_states(home_assistant, name, **changes):
+def test_a_deleted_statistic_is_restored_from_sqlite_whatever_its_ids_mean_here(home_assistant):
+    [other_entity] = in_session(home_assistant, lambda session: states_metadata_ids(session, LEVEL))
+    deleted = "sensor.deleted_too"
+    home_assistant.add_statistic(deleted, "mm", {hour: 5.0 for hour in HOURS})
+    commit(home_assistant)
+    before = hourly(home_assistant, deleted)
+    name = saved_with_states(home_assistant, "deleted.jsonl", deleted, states=[{"metadata_id": other_entity}])
+    assert home_assistant.command({"type": "recorder/clear_statistics", "statistic_ids": [deleted]})["success"]
+    commit(home_assistant)
+
+    run(home_assistant, "restore", backup=name)
+    assert hourly(home_assistant, deleted) == before
+
+
+def states_metadata_ids(session, entity_id):
+    from homeassistant.components.recorder.db_schema import StatesMeta
+
+    return session.scalars(select(StatesMeta.metadata_id).where(StatesMeta.entity_id == entity_id)).all()
+
+
+def saved_with_states(home_assistant, name, statistic_id=LEVEL, states=(), **changes):
     """An export as SQLite gives it, in the backup folder."""
-    exported = run(home_assistant, "export", statistic_id=LEVEL)["backup"]
+    exported = run(home_assistant, "export", statistic_id=statistic_id)["backup"]
     backup = json.loads((backup_folder(home_assistant) / exported).read_text())
     backup["recorder"] = {
-        "statistic_id": LEVEL, "start": backup["period_start"], "end": backup["period_end"],
-        "five_minute_rows": [], "states": [],
+        "statistic_id": statistic_id, "start": backup["period_start"], "end": backup["period_end"],
+        "five_minute_rows": [], "states": list(states),
     }
     (backup_folder(home_assistant) / name).write_text(json.dumps(backup | changes))
     return name
@@ -277,6 +309,23 @@ def test_a_backup_made_on_sqlite_is_restored_without_its_states(home_assistant):
     assert "restore it instead" in error(home_assistant, "undo", backup=name)
     run(home_assistant, "restore", backup=name)
     assert_put_back(home_assistant, before)
+
+
+def test_a_deleted_statistic_is_restored_and_can_be_taken_back(home_assistant):
+    deleted = "sensor.deleted"
+    home_assistant.add_statistic(deleted, "mm", {hour: 5.0 for hour in HOURS})
+    commit(home_assistant)
+    before = hourly(home_assistant, deleted)
+    assert len(before) == 48
+    exported = run(home_assistant, "export", statistic_id=deleted)["backup"]
+    assert home_assistant.command({"type": "recorder/clear_statistics", "statistic_ids": [deleted]})["success"]
+    commit(home_assistant)
+    assert hourly(home_assistant, deleted) == {}
+
+    replaced = run(home_assistant, "restore", backup=exported)["replaced"]
+    assert hourly(home_assistant, deleted) == before
+    run(home_assistant, "restore", backup=replaced)
+    assert hourly(home_assistant, deleted) == {}
 
 
 def test_a_backup_of_states_alone_is_refused(home_assistant):
