@@ -50,6 +50,9 @@ class RunTask(RecorderTask):
         try:
             # The recorder looks its latest 5-minute rows up by IDs it remembers, which may be gone
             get_short_term_statistics_run_cache(instance.hass).remove_metadata_ids(self.sessions.written_metadata_ids)
+            if self.sessions.statistics_deleted:
+                # It would still give a deleted statistic's metadata, and its ID
+                instance.statistics_meta_manager.reset()
         except Exception:  # noqa: BLE001
             _LOGGER.exception(
                 "The run is committed, but recent statistics may be missing until Home Assistant is restarted"
