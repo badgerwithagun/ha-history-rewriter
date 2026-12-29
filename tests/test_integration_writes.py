@@ -91,6 +91,19 @@ def states(home_assistant, entity_id):
     )
 
 
+def commit(home_assistant):
+    """What the recorder holds, so a read through another session sees it."""
+    from homeassistant.components.recorder import get_instance
+    from homeassistant.components.recorder.tasks import CommitTask
+
+    async def queued():
+        recorder = get_instance(home_assistant.hass)
+        recorder.queue_task(CommitTask())
+        await recorder.async_block_till_done()
+
+    home_assistant.run(queued())
+
+
 def run(home_assistant, action, **data):
     reply = home_assistant.run_action(data, action=action)
     assert reply["success"], reply
@@ -181,6 +194,29 @@ def test_a_restore_puts_back_an_export(home_assistant):
 
     assert restored["restored"] == [exported["exported"]]
     assert history(home_assistant) == before
+
+
+def test_a_deleted_statistic_is_restored_and_restoring_what_that_replaced_deletes_it_again(home_assistant):
+    deleted = "sensor.deleted"
+    home_assistant.add_statistic(deleted, "°C", {hour: 20.0 for hour in HOURS})
+    commit(home_assistant)
+    before = history(home_assistant)
+    exported = run(home_assistant, "export", statistic_id=deleted)
+    assert home_assistant.command({"type": "recorder/clear_statistics", "statistic_ids": [deleted]})["success"]
+    commit(home_assistant)
+    assert not hourly(home_assistant, deleted, "mean")
+
+    replaced = run(home_assistant, "restore", backup=exported["backup"])["replaced"]
+    assert history(home_assistant) == before
+    # The recorder caches its metadata as it imports
+    home_assistant.add_statistic(deleted, "°C", {hour: 21.0 for hour in HOURS})
+    run(home_assistant, "restore", backup=replaced)
+
+    assert not query(home_assistant, "select id from statistics_meta where statistic_id = ?", deleted)
+    # The recorder doesn't import under the deleted statistic's ID from its cache
+    home_assistant.add_statistic(deleted, "°C", {HOURS[0]: 22.0})
+    commit(home_assistant)
+    assert hourly(home_assistant, deleted, "mean") == [22.0]
 
 
 def test_a_remap_converts_every_kind_of_history_and_undo_puts_it_all_back(home_assistant):

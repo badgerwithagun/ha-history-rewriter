@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
 from .reader import HistoryReader, UnknownStatisticError
-from .recorder import RecorderError, RecorderTables, Snapshot, saved_snapshot
+from .recorder import RecorderError, RecorderTables, Snapshot, is_first_format, saved_snapshot
 
 if TYPE_CHECKING:
     from .writer import HistoryWriter
@@ -66,6 +66,7 @@ def export_statistic(
             "unit_of_measurement": ha_metadata["statistics_unit_of_measurement"],
             "mean_type": ha_metadata["mean_type"],
             "has_sum": ha_metadata["has_sum"],
+            "unit_class": ha_metadata["unit_class"],
         },
         "period_start": period_start.isoformat(),
         "period_end": period_end.isoformat(),
@@ -103,6 +104,28 @@ def _states_only_backup(
 def is_states_only(backup: dict) -> bool:
     """A backup of an entity's recorded states alone: it has no statistics."""
     return backup.get("metadata") is None
+
+
+def absent_backup(writer: HistoryWriter, backup: dict) -> dict:
+    """What restoring backup replaces when its statistic has been deleted: the statistic, absent.
+
+    Restoring it deletes the statistic again, once the backup's period is all it holds.
+    """
+    return {
+        "statistic_id": backup["statistic_id"],
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "ha_version": writer.ha_version,
+        "metadata": backup["metadata"],
+        "period_start": backup["period_start"],
+        "period_end": backup["period_end"],
+        "rows": [],
+        "absent": True,
+    }
+
+
+def is_absent(backup: dict) -> bool:
+    """A backup of a statistic that didn't exist, made by restoring it: see absent_backup."""
+    return backup.get("absent", False)
 
 
 @dataclass
@@ -221,11 +244,28 @@ def restore(
         raise RecorderError(f"{backup_id(backup)} holds only recorded states: restore it with the recorder's database")
     if with_recent and "recorder" not in backup:
         raise RecorderError(f"{backup_id(backup)} was exported without the recorder's database")
+    statistic_id = backup["statistic_id"]
+    added = deleted = False
+    exists = states_only or statistic_exists(writer, statistic_id)
+    if not exists or is_absent(backup):
+        require_adds_and_deletes(writer, statistic_id)
+    if not exists:
+        if is_absent(backup):
+            # Already deleted again: only the states can differ
+            states_only = True
+        else:
+            # Deleted since the backup: it comes back with the backup's metadata
+            backup = _added_back(writer, backup, with_recent)
+            added = True
     if states_only:
-        writer.tables.replace(saved_snapshot(writer.tables, backup))
+        if with_recent:
+            writer.tables.replace(saved_snapshot(writer.tables, backup))
     else:
-        require_replaceable(writer, backup["statistic_id"])
+        require_replaceable(writer, statistic_id)
         replace_from_backup(writer, backup, saved_snapshot(writer.tables, backup) if with_recent else None)
+        if is_absent(backup) and not writer.holds_rows(statistic_id):
+            writer.delete_statistic(statistic_id)
+            deleted = True
     log_entry = {
         "time": datetime.now(timezone.utc).isoformat(),
         "action": "restore",
@@ -235,6 +275,10 @@ def restore(
         "row_count": len(backup["rows"]),
         "backup": backup_id(backup),
     }
+    if added:
+        log_entry["statistic_added"] = True
+    if deleted:
+        log_entry["statistic_deleted"] = True
     if states_only:
         log_entry["states_only"] = True
     elif (name := writer.stored_name(backup["metadata"])) != backup["metadata"]["name"]:
@@ -242,6 +286,38 @@ def restore(
     if log_file is not None:
         append_to_log(log_file, log_entry)
     return log_entry
+
+
+def require_adds_and_deletes(writer: HistoryWriter, statistic_id: str):
+    if not writer.adds_and_deletes_statistics:
+        raise UnsupportedStatisticError(
+            f"{statistic_id} was deleted, or is deleted by this backup: only the integration's restore action can "
+            "add or delete a statistic"
+        )
+
+
+def statistic_exists(writer: HistoryWriter, statistic_id: str) -> bool:
+    try:
+        writer.get_statistics_metadata(statistic_id)
+    except UnknownStatisticError:
+        return False
+    return True
+
+
+def _added_back(writer: HistoryWriter, backup: dict, with_recent: bool) -> dict:
+    """Adds the statistic with the backup's metadata, under its old ID if that is free.
+
+    Returns the backup, its 5-minute rows under the ID the statistic was given, and without their own IDs: those went
+    with the statistic, and may be another's rows now.
+    """
+    saved = backup.get("recorder") if with_recent else None
+    saved_rows = [] if saved is None or is_first_format(saved) else saved["five_minute_rows"]
+    metadata_id = writer.add_statistic(backup["metadata"], saved_rows[0]["metadata_id"] if saved_rows else None)
+    if not saved_rows:
+        return backup
+    return backup | {"recorder": saved | {"five_minute_rows": [
+        {name: value for name, value in row.items() if name != "id"} | {"metadata_id": metadata_id} for row in saved_rows
+    ]}}
 
 
 def replace_from_backup(writer: HistoryWriter, backup: dict, recent: Snapshot | None):

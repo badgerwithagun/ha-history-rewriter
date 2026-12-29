@@ -85,7 +85,7 @@ def test_export_writes_metadata_and_hourly_rows_ready_for_import(home_assistant,
     assert backup["ha_version"] == "2026.12.1"
     assert backup["period_start"] == "2026-11-27T09:00:00+00:00"
     assert backup["period_end"] == "2026-11-27T11:00:00+00:00"
-    assert backup["metadata"] == METER
+    assert backup["metadata"] == METER | {"unit_class": None}
     assert backup["rows"] == [
         {"start": "2026-11-27T09:00:00+00:00", "mean": None, "min": None, "max": None,
          "state": 0.5, "sum": 0.5, "last_reset": None},
@@ -187,6 +187,19 @@ def test_restore_refuses_a_circular_mean_because_spook_would_import_it_as_arithm
             restore(SpookWriter(client), backup, log_file)
 
     assert home_assistant.metadata["sensor.wind_direction"]["mean_type"] == 2
+    assert not log_file.exists()
+
+
+def test_restore_of_a_deleted_statistic_is_refused_as_only_the_integration_adds_one(home_assistant, tmp_path):
+    log_file = tmp_path / "rewrites.jsonl"
+    with HomeAssistantClient.connect(home_assistant.url, "valid-token") as client:
+        backup = export_statistic(client, "sensor.meter", utc(2026, 11, 27, 9), utc(2026, 11, 27, 11))
+        del home_assistant.metadata["sensor.meter"]
+
+        with pytest.raises(UnsupportedStatisticError, match="integration's restore action"):
+            restore(SpookWriter(client), backup, log_file)
+
+    assert "sensor.meter" not in home_assistant.metadata
     assert not log_file.exists()
 
 

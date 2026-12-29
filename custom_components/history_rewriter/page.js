@@ -38,6 +38,18 @@ const STYLE = `
   progress { width: 100%; accent-color: var(--primary-color); }
   .note { color: var(--secondary-text-color); font-size: 14px; }
   .scroll { overflow-x: auto; }
+  .backups { container-type: inline-size; }
+  .backups td:nth-child(-n+2) { overflow-wrap: anywhere; }
+  @container (max-width: 720px) {
+    .backups table, .backups tbody { display: block; }
+    .backups tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 8px; padding: 8px 4px;
+      border-bottom: 1px solid var(--divider-color); }
+    .backups tr:has(th) { display: none; }
+    .backups td { grid-column: 1; padding: 2px 0; border: none; }
+    .backups td:first-child { font-weight: 500; }
+    .backups td:last-child { grid-area: 1 / 2 / span 4; align-self: center; }
+    .backups td:nth-child(3):not(:empty)::before { content: "Made "; }
+  }
   [hidden] { display: none !important; }
 `;
 
@@ -894,7 +906,8 @@ class BackupsTab extends Tab {
     if (!backups.length) return [note(`There are none yet in ${folder}.`)];
     return [
       note(`In ${folder}, newest first.`),
-      this.table(["Sensor", "Period", "Made", "By", ""], backups.map((file) => this.rowOf(file)), "text"),
+      element("div", { className: "backups" },
+        this.table(["Sensor", "Period", "Made", "By", ""], backups.map((file) => this.rowOf(file)), "text")),
       ...(total > backups.length ? [element("div", { className: "buttons" },
         note(`${backups.length.toLocaleString()} of ${total.toLocaleString()} shown.`),
         this.button("Show more", () => { this.shown += BACKUPS_SHOWN; this.readList(); }, { appearance: "plain" }))] : []),
