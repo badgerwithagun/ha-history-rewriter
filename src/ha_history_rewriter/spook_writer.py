@@ -26,6 +26,9 @@ WRITE_WINDOW = 150
 
 
 class SpookWriter:
+    adds_and_deletes_statistics = False
+    """Spook can't set a statistic's metadata as a backup has it, nor the recorder's ID of its 5-minute rows."""
+
     def __init__(self, client: HomeAssistantClient, recorder: Path | None = None, batch_size: int = BATCH_SIZE):
         self._client = client
         self._batch_size = batch_size
@@ -76,6 +79,12 @@ class SpookWriter:
     def stored_name(self, metadata: dict) -> str:
         return metadata["name"] or metadata["statistic_id"]
 
+    def add_statistic(self, metadata: dict, metadata_id: int | None = None) -> int:
+        raise UnsupportedStatisticError(f"{metadata['statistic_id']}: see adds_and_deletes_statistics")
+
+    def delete_statistic(self, statistic_id: str):
+        raise UnsupportedStatisticError(f"{statistic_id}: see adds_and_deletes_statistics")
+
 
 def wait_until_cleared(
     tables: RecorderTables, statistic_id: str, start: datetime, end: datetime, timeout: float = CLEAR_TIMEOUT
@@ -120,8 +129,11 @@ def seconds_until_write_window(now: datetime, needed: float = 60) -> float:
 
 
 def _spook_metadata(metadata: dict) -> dict:
-    """Spook takes has_mean, not mean_type, and imports has_mean as an arithmetic mean."""
-    return {name: value for name, value in metadata.items() if name != "mean_type"} | {
+    """Spook takes has_mean, not mean_type, and imports has_mean as an arithmetic mean.
+
+    unit_class is left out, as it was before backups held it.
+    """
+    return {name: value for name, value in metadata.items() if name not in ("mean_type", "unit_class")} | {
         "has_mean": metadata["mean_type"] != 0
     }
 

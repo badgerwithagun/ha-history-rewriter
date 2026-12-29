@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from homeassistant.components.recorder.db_schema import (
     StateAttributes, States, StatesMeta, Statistics, StatisticsMeta, StatisticsRuns, StatisticsShortTerm,
 )
+from homeassistant.components.recorder.statistics import STATISTIC_UNIT_TO_UNIT_CONVERTER
 from homeassistant.const import __version__
 from homeassistant.util.collection import chunked_or_all
 from sqlalchemy import bindparam, delete, func, insert, select, update
@@ -114,13 +115,19 @@ class SessionTables(RecorderTables):
 
 
 class SessionWriter:
-    """A HistoryWriter. written_metadata_ids gathers the recorder's IDs of the statistics it has written."""
+    """A HistoryWriter. written_metadata_ids gathers the recorder's IDs of the statistics it has written.
+
+    statistics_deleted is whether it has deleted any, which the recorder's cache of their metadata still holds.
+    """
 
     ha_version = __version__
+    adds_and_deletes_statistics = True
 
     def __init__(self, session: Session):
+        self._session = session
         self.tables = SessionTables(session)
         self.written_metadata_ids: set[int] = set()
+        self.statistics_deleted = False
 
     def get_statistics_metadata(self, statistic_id: str) -> dict:
         row = self.tables.find_statistic(statistic_id)
@@ -205,6 +212,40 @@ class SessionWriter:
         """Names aren't written."""
         return metadata["name"]
 
+    def add_statistic(self, metadata: dict, metadata_id: int | None = None) -> int:
+        """A backup from before backups held unit_class gets the one Home Assistant gives its unit."""
+        table = StatisticsMeta.__table__
+        if metadata_id is not None and self._session.scalar(select(table.c.id).where(table.c.id == metadata_id)):
+            metadata_id = None
+        if "unit_class" in metadata:
+            unit_class = metadata["unit_class"]
+        else:
+            converter = STATISTIC_UNIT_TO_UNIT_CONVERTER.get(metadata["unit_of_measurement"])
+            unit_class = converter.UNIT_CLASS if converter else None
+        values = {
+            "statistic_id": metadata["statistic_id"],
+            "source": metadata["source"],
+            "name": metadata["name"],
+            "unit_of_measurement": metadata["unit_of_measurement"],
+            "unit_class": unit_class,
+            "mean_type": metadata["mean_type"],
+            # Home Assistant 2026 leaves the column it replaced with mean_type null
+            "has_mean": None,
+            "has_sum": metadata["has_sum"],
+        } | ({} if metadata_id is None else {"id": metadata_id})
+        result = self._session.execute(insert(table).values(values))
+        return metadata_id if metadata_id is not None else result.inserted_primary_key[0]
+
+    def delete_statistic(self, statistic_id: str):
+        table = StatisticsMeta.__table__
+        metadata_id = self.tables.statistic_metadata_id(statistic_id)
+        for rows in (HOURLY_ROWS, FIVE_MINUTE_ROWS):
+            model = MODELS[rows.name]
+            self._session.execute(delete(model).where(model.c.metadata_id == metadata_id))
+        self._session.execute(delete(table).where(table.c.id == metadata_id))
+        self.written_metadata_ids.add(metadata_id)
+        self.statistics_deleted = True
+
     def _written(self, metadata: dict) -> int:
         self.require_writable(metadata)
         metadata_id = self.tables.statistic_metadata_id(metadata["statistic_id"])
@@ -215,12 +256,14 @@ class SessionWriter:
 class RecorderSessions:
     """Gives writers on the thread's own session, which the recorder's code uses too.
 
-    written_metadata_ids gathers the recorder's IDs of the statistics written and committed.
+    written_metadata_ids gathers the recorder's IDs of the statistics written and committed, and statistics_deleted
+    whether any were deleted.
     """
 
     def __init__(self, get_session: Callable[[], Session]):
         self._get_session = get_session
         self.written_metadata_ids: set[int] = set()
+        self.statistics_deleted = False
 
     @contextmanager
     def read(self):
@@ -240,6 +283,7 @@ class RecorderSessions:
             yield writer
             session.commit()
         self.written_metadata_ids |= writer.written_metadata_ids
+        self.statistics_deleted = self.statistics_deleted or writer.statistics_deleted
 
     @contextmanager
     def _session(self):

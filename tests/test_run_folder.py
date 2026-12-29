@@ -309,6 +309,137 @@ def test_what_a_restored_run_to_now_replaced_can_be_restored(runs, database):
     assert (states, five_minute_rows, hours) == (*rewritten[:2], pytest.approx(rewritten[2]))
 
 
+TWELVE = ELEVEN + timedelta(hours=1)
+META_COLUMNS = "id, statistic_id, source, unit_of_measurement, unit_class, mean_type, has_mean, has_sum, name"
+
+
+def statistic_meta(database, statistic_id=ENERGY):
+    connection = sqlite3.connect(database)
+    connection.row_factory = sqlite3.Row
+    row = connection.execute(f"select {META_COLUMNS} from statistics_meta where statistic_id = ?", (statistic_id,)).fetchone()
+    return None if row is None else dict(row)
+
+
+def statistic_rows(database, statistic_id=ENERGY):
+    """Its hourly and 5-minute rows, as (id, start_ts, sum), under its ID now."""
+    connection = sqlite3.connect(database)
+    return [
+        connection.execute(
+            f"select r.id, r.start_ts, round(r.sum, 9) from {table} r join statistics_meta m on m.id = r.metadata_id"
+            " where m.statistic_id = ? order by r.start_ts", (statistic_id,),
+        ).fetchall()
+        for table in ("statistics", "statistics_short_term")
+    ]
+
+
+def delete_statistic(database, statistic_id=ENERGY):
+    """As Home Assistant's recorder/clear_statistics does: its rows go with it."""
+    connection = sqlite3.connect(database)
+    connection.execute("pragma foreign_keys = on")
+    connection.execute("delete from statistics_meta where statistic_id = ?", (statistic_id,))
+    connection.commit()
+
+
+@pytest.fixture
+def energy_meta(database):
+    with sqlite3.connect(database) as connection:
+        connection.execute("update statistics_meta set unit_class = 'energy', name = 'Energy'")
+    return statistic_meta(database)
+
+
+def test_a_deleted_statistic_is_restored_with_its_metadata_id_and_rows(runs, database, energy_meta):
+    exported, _ = runs.export(ENERGY, NINE, TWELVE)
+    before = statistic_rows(database), recorded(database)[0]
+    delete_statistic(database)
+
+    runs.restore(exported)
+
+    assert statistic_meta(database) == energy_meta
+    assert (statistic_rows(database), recorded(database)[0]) == before
+
+
+def test_a_backup_from_before_unit_class_was_saved_restores_the_class_of_its_unit(runs, database, energy_meta, tmp_path):
+    exported, _ = runs.export(ENERGY, NINE, TWELVE)
+    path = tmp_path / "runs" / exported
+    backup = json.loads(path.read_text())
+    del backup["metadata"]["unit_class"]
+    path.write_text(json.dumps(backup))
+    delete_statistic(database)
+
+    runs.restore(exported)
+
+    assert statistic_meta(database)["unit_class"] == "energy"
+
+
+def test_a_deleted_statistic_whose_id_has_been_taken_gets_a_new_one_for_its_5_minute_rows(runs, database, energy_meta):
+    exported, _ = runs.export(ENERGY, NINE, TWELVE)
+    hours, five_minute_rows = statistic_rows(database)
+    delete_statistic(database)
+    with sqlite3.connect(database) as connection:
+        connection.execute("insert into statistics_meta (id, statistic_id) values (1, 'sensor.newcomer')")
+
+    runs.restore(exported)
+
+    assert statistic_meta(database) == energy_meta | {"id": statistic_meta(database)["id"]}
+    assert statistic_meta(database)["id"] not in (1, 2)
+    restored_hours, restored_five_minute_rows = statistic_rows(database)
+    assert ([row[1:] for row in restored_hours], restored_five_minute_rows) == ([row[1:] for row in hours], five_minute_rows)
+    assert statistic_meta(database, "sensor.newcomer")["id"] == 1
+
+
+def test_restoring_what_a_restore_of_a_deleted_statistic_replaced_deletes_it_again(runs, database, energy_meta, tmp_path):
+    exported, _ = runs.export(ENERGY, NINE, TWELVE)
+    delete_statistic(database)
+    deleted = recorded(database)
+
+    replaced, _ = runs.restore(exported)
+    runs.restore(replaced)
+
+    assert statistic_meta(database) is None
+    assert recorded(database) == deleted
+    entries = [json.loads(line) for line in (tmp_path / "runs" / "rewrites.jsonl").read_text().splitlines()]
+    assert [(entry.get("statistic_added"), entry.get("statistic_deleted")) for entry in entries
+            if entry["action"] == "restore"] == [(True, None), (None, True)]
+
+
+def test_an_absent_backup_keeps_a_statistic_that_has_rows_outside_its_period(runs, database, energy_meta):
+    exported, _ = runs.export(ENERGY, NINE, ELEVEN)
+    delete_statistic(database)
+    replaced, _ = runs.restore(exported)
+    metadata_id = statistic_meta(database)["id"]
+    with sqlite3.connect(database) as connection:
+        # Compiled since the restore
+        connection.execute(
+            "insert into statistics (metadata_id, start_ts, state, sum) values (?, ?, 3, 3)", (metadata_id, ELEVEN.timestamp())
+        )
+
+    runs.restore(replaced)
+
+    hours, five_minute_rows = statistic_rows(database)
+    assert ([row[1:] for row in hours], five_minute_rows) == ([(ELEVEN.timestamp(), 3.0)], [])
+
+
+def test_restoring_into_an_existing_statistic_keeps_its_metadata(runs, database, energy_meta):
+    exported, _ = runs.export(ENERGY, NINE, TWELVE)
+    with sqlite3.connect(database) as connection:
+        connection.execute("update statistics_meta set name = 'Energy now', unit_class = null")
+
+    runs.restore(exported)
+
+    assert statistic_meta(database) == energy_meta | {"name": "Energy now", "unit_class": None}
+
+
+def test_a_restore_of_a_deleted_statistic_committed_just_before_a_crash_is_logged(runs, database, tmp_path):
+    exported, _ = runs.export(ENERGY, NINE, TWELVE)
+    delete_statistic(database)
+    runs.restore(exported)
+    die_around_the_commit(tmp_path)
+
+    runs.restore(exported)
+
+    assert logged_actions(tmp_path)[:2] == ["committing", "restore"]
+
+
 def test_a_statistic_renamed_after_a_crash_doesnt_block_other_runs(runs, database, tmp_path):
     exported, _ = runs.export("sensor.other", NINE, ELEVEN)
     runs.rewrite(plan_to_ten_past_eleven())

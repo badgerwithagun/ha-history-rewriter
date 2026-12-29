@@ -12,8 +12,8 @@ from functools import lru_cache
 from pathlib import Path
 
 from .ha_history_rewriter.backup import (
-    PendingLog, UnreadableFileError, append_to_log, backup_id, export_statistic, is_states_only, read_backups, read_log,
-    restore, write_backup,
+    PendingLog, UnreadableFileError, absent_backup, append_to_log, backup_id, export_statistic, is_absent,
+    is_states_only, read_backups, read_log, restore, write_backup,
 )
 from .ha_history_rewriter.hours import on_the_hour
 from .ha_history_rewriter.reader import UnknownStatisticError, first_hour
@@ -115,7 +115,10 @@ class RunFolder:
                     if not _holds_own_states(backup, writer.tables):
                         # Moved from another sensor: the states and 5-minute rows are still that one's
                         backup.pop("recorder", None)
-                    replaces = export_statistic(writer, backup["statistic_id"], start, end, writer.tables)
+                    if is_states_only(backup) or writer.tables.find_statistic(backup["statistic_id"]):
+                        replaces = export_statistic(writer, backup["statistic_id"], start, end, writer.tables)
+                    else:
+                        replaces = absent_backup(writer, backup)
                     if "recorder" in backup:
                         # A run to now's backup holds 5-minute rows and states past the period's last hour
                         recent_end = max(end, saved_snapshot(writer.tables, backup).end)
@@ -291,7 +294,11 @@ def _holds(writer: SessionWriter, backup: dict, made_by_remap: bool) -> bool | N
     start, end = (datetime.fromisoformat(backup[time]) for time in ("period_start", "period_end"))
     # A backup of states alone has no hourly rows, and its entity no statistics to export them from
     if not is_states_only(backup):
-        if export_statistic(writer, backup["statistic_id"], start, end)["rows"] != backup["rows"]:
+        if not writer.tables.find_statistic(backup["statistic_id"]):
+            # Restoring an absent backup can delete it. Otherwise it has been deleted or renamed since.
+            if not is_absent(backup):
+                return None
+        elif export_statistic(writer, backup["statistic_id"], start, end)["rows"] != backup["rows"]:
             return False
     if not _holds_own_states(backup, writer.tables):
         return True
@@ -325,8 +332,11 @@ def _holds_own_states(backup: dict, tables: RecorderTables) -> bool:
     if is_first_format(saved):
         return saved["statistic_id"] == statistic_id
     state = tables.latest_state(statistic_id)
+    statistic = tables.find_statistic(statistic_id)
+    # A deleted statistic's rows are given the ID it gets when it is added back
+    metadata_ids = {statistic["id"]} if statistic else {row["metadata_id"] for row in saved["five_minute_rows"][:1]}
     return (
         saved["statistic_id"] == statistic_id
-        and all(row["metadata_id"] == tables.statistic_metadata_id(statistic_id) for row in saved["five_minute_rows"])
+        and all(row["metadata_id"] in metadata_ids for row in saved["five_minute_rows"])
         and all(state and saved_state["metadata_id"] == state["metadata_id"] for saved_state in saved["states"])
     )
