@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .ha_history_rewriter.backup import (
     PendingLog, UnreadableFileError, absent_backup, append_to_log, backup_id, export_statistic, is_absent,
-    is_states_only, read_backups, read_log, restore, write_backup,
+    is_states_only, read_backups, read_log, restore, statistic_exists, write_backup,
 )
 from .ha_history_rewriter.hours import on_the_hour
 from .ha_history_rewriter.reader import UnknownStatisticError, first_hour
@@ -112,10 +112,13 @@ class RunFolder:
             with self._run("restore", name) as (writer, log):
                 for backup in backups:
                     start, end = (datetime.fromisoformat(backup[time]) for time in ("period_start", "period_end"))
+                    exists = is_states_only(backup) or statistic_exists(writer, backup["statistic_id"])
+                    if not exists and not is_absent(backup):
+                        _require_not_moved(writer, backup)
                     if not _holds_own_states(backup, writer.tables):
                         # Moved from another sensor: the states and 5-minute rows are still that one's
                         backup.pop("recorder", None)
-                    if is_states_only(backup) or writer.tables.find_statistic(backup["statistic_id"]):
+                    if exists:
                         replaces = export_statistic(writer, backup["statistic_id"], start, end, writer.tables)
                     else:
                         replaces = absent_backup(writer, backup)
@@ -294,7 +297,7 @@ def _holds(writer: SessionWriter, backup: dict, made_by_remap: bool) -> bool | N
     start, end = (datetime.fromisoformat(backup[time]) for time in ("period_start", "period_end"))
     # A backup of states alone has no hourly rows, and its entity no statistics to export them from
     if not is_states_only(backup):
-        if not writer.tables.find_statistic(backup["statistic_id"]):
+        if not statistic_exists(writer, backup["statistic_id"]):
             # Restoring an absent backup can delete it. Otherwise it has been deleted or renamed since.
             if not is_absent(backup):
                 return None
@@ -322,6 +325,25 @@ def _holds(writer: SessionWriter, backup: dict, made_by_remap: bool) -> bool | N
             return False
         purged = purged or len(now) < len(old)
     return None if purged else True
+
+
+def _require_not_moved(writer: SessionWriter, backup: dict):
+    """A statistic is only added back from its own backup: its 5-minute rows and states belong to nothing else.
+
+    A backup without them can't be told apart.
+    """
+    saved = backup.get("recorder")
+    if saved is None or is_first_format(saved):
+        return
+    statistic_id = backup["statistic_id"]
+    others = {writer.statistic_with_id(row["metadata_id"]) for row in saved["five_minute_rows"]}
+    others |= {writer.entity_of_states(state["metadata_id"]) for state in saved["states"]}
+    if others := sorted(other for other in others if other not in (None, statistic_id)):
+        raise RewriteError(
+            f"{statistic_id} has no statistics to restore into, and the backup's 5-minute rows or states are "
+            f"{', '.join(others)}'s: it was moved from another sensor, or that one has the deleted statistic's ID. "
+            "Only a statistic's own backup adds it back"
+        )
 
 
 def _holds_own_states(backup: dict, tables: RecorderTables) -> bool:

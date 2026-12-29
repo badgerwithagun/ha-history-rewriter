@@ -371,20 +371,28 @@ def test_a_backup_from_before_unit_class_was_saved_restores_the_class_of_its_uni
     assert statistic_meta(database)["unit_class"] == "energy"
 
 
-def test_a_deleted_statistic_whose_id_has_been_taken_gets_a_new_one_for_its_5_minute_rows(runs, database, energy_meta):
+def test_a_deleted_statistic_whose_id_another_has_taken_isnt_added_back(runs, database, energy_meta):
     exported, _ = runs.export(ENERGY, NINE, TWELVE)
-    hours, five_minute_rows = statistic_rows(database)
     delete_statistic(database)
     with sqlite3.connect(database) as connection:
-        connection.execute("insert into statistics_meta (id, statistic_id) values (1, 'sensor.newcomer')")
+        connection.execute("insert into statistics_meta (id, statistic_id) values (?, 'sensor.newcomer')", (energy_meta["id"],))
+    before = recorded(database)
 
-    runs.restore(exported)
+    with pytest.raises(RewriteError, match="sensor.newcomer's"):
+        runs.restore(exported)
 
-    assert statistic_meta(database) == energy_meta | {"id": statistic_meta(database)["id"]}
-    assert statistic_meta(database)["id"] not in (1, 2)
-    restored_hours, restored_five_minute_rows = statistic_rows(database)
-    assert ([row[1:] for row in restored_hours], restored_five_minute_rows) == ([row[1:] for row in hours], five_minute_rows)
-    assert statistic_meta(database, "sensor.newcomer")["id"] == 1
+    assert (statistic_meta(database), recorded(database)) == (None, before)
+
+
+def test_a_backup_moved_to_a_sensor_with_no_statistics_doesnt_add_one(runs, database, tmp_path):
+    exported, _ = runs.export(ENERGY, NINE, TWELVE)
+    path = tmp_path / "runs" / exported
+    path.write_text(path.read_text().replace(f'"{ENERGY}"', '"sensor.new_energy"'))
+
+    with pytest.raises(RewriteError, match=f"{ENERGY}'s: it was moved"):
+        runs.restore(exported)
+
+    assert statistic_meta(database, "sensor.new_energy") is None
 
 
 def test_restoring_what_a_restore_of_a_deleted_statistic_replaced_deletes_it_again(runs, database, energy_meta, tmp_path):

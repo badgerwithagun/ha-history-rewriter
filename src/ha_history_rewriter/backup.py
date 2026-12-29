@@ -246,7 +246,7 @@ def restore(
         raise RecorderError(f"{backup_id(backup)} was exported without the recorder's database")
     statistic_id = backup["statistic_id"]
     added = deleted = False
-    exists = states_only or _exists(writer, statistic_id)
+    exists = states_only or statistic_exists(writer, statistic_id)
     if not exists or is_absent(backup):
         require_adds_and_deletes(writer, statistic_id)
     if not exists:
@@ -255,7 +255,7 @@ def restore(
             states_only = True
         else:
             # Deleted since the backup: it comes back with the backup's metadata
-            backup = _added_back(writer, backup, with_recent)
+            _added_back(writer, backup, with_recent)
             added = True
     if states_only:
         if with_recent:
@@ -263,7 +263,7 @@ def restore(
     else:
         require_replaceable(writer, statistic_id)
         replace_from_backup(writer, backup, saved_snapshot(writer.tables, backup) if with_recent else None)
-        if is_absent(backup) and not writer.tables.holds_rows(statistic_id):
+        if is_absent(backup) and not writer.holds_rows(statistic_id):
             writer.delete_statistic(statistic_id)
             deleted = True
     log_entry = {
@@ -296,7 +296,7 @@ def require_adds_and_deletes(writer: HistoryWriter, statistic_id: str):
         )
 
 
-def _exists(writer: HistoryWriter, statistic_id: str) -> bool:
+def statistic_exists(writer: HistoryWriter, statistic_id: str) -> bool:
     try:
         writer.get_statistics_metadata(statistic_id)
     except UnknownStatisticError:
@@ -304,20 +304,11 @@ def _exists(writer: HistoryWriter, statistic_id: str) -> bool:
     return True
 
 
-def _added_back(writer: HistoryWriter, backup: dict, with_recent: bool) -> dict:
-    """Adds the statistic with the backup's metadata, under its old ID if that is free.
-
-    Returns the backup, its 5-minute rows moved to the ID it was given.
-    """
+def _added_back(writer: HistoryWriter, backup: dict, with_recent: bool):
+    """Adds the statistic with the backup's metadata, under the ID of its 5-minute rows, which must be free."""
     saved = backup.get("recorder") if with_recent else None
     saved_rows = [] if saved is None or is_first_format(saved) else saved["five_minute_rows"]
-    old_id = saved_rows[0]["metadata_id"] if saved_rows else None
-    metadata_id = writer.add_statistic(backup["metadata"], old_id)
-    if metadata_id == old_id or not saved_rows:
-        return backup
-    return backup | {"recorder": saved | {
-        "five_minute_rows": [row | {"metadata_id": metadata_id} for row in saved_rows]
-    }}
+    writer.add_statistic(backup["metadata"], saved_rows[0]["metadata_id"] if saved_rows else None)
 
 
 def replace_from_backup(writer: HistoryWriter, backup: dict, recent: Snapshot | None):

@@ -215,8 +215,12 @@ class SessionWriter:
     def add_statistic(self, metadata: dict, metadata_id: int | None = None) -> int:
         """A backup from before backups held unit_class gets the one Home Assistant gives its unit."""
         table = StatisticsMeta.__table__
-        if metadata_id is not None and self._session.scalar(select(table.c.id).where(table.c.id == metadata_id)):
-            metadata_id = None
+        if metadata_id is not None and (
+            other := self._session.scalar(select(table.c.statistic_id).where(table.c.id == metadata_id))
+        ):
+            raise UnsupportedStatisticError(
+                f"{metadata['statistic_id']} can't be added back under its ID, {metadata_id}: {other} has it"
+            )
         if "unit_class" in metadata:
             unit_class = metadata["unit_class"]
         else:
@@ -236,15 +240,36 @@ class SessionWriter:
         result = self._session.execute(insert(table).values(values))
         return metadata_id if metadata_id is not None else result.inserted_primary_key[0]
 
+    def holds_rows(self, statistic_id: str) -> bool:
+        metadata_id = self._statistic_id_row(statistic_id)
+        models = (MODELS[rows.name] for rows in (HOURLY_ROWS, FIVE_MINUTE_ROWS))
+        return metadata_id is not None and any(
+            self._session.scalar(select(model.c.id).where(model.c.metadata_id == metadata_id).limit(1)) is not None
+            for model in models
+        )
+
     def delete_statistic(self, statistic_id: str):
         table = StatisticsMeta.__table__
-        metadata_id = self.tables.statistic_metadata_id(statistic_id)
+        metadata_id = self._statistic_id_row(statistic_id)
         for rows in (HOURLY_ROWS, FIVE_MINUTE_ROWS):
             model = MODELS[rows.name]
             self._session.execute(delete(model).where(model.c.metadata_id == metadata_id))
         self._session.execute(delete(table).where(table.c.id == metadata_id))
         self.written_metadata_ids.add(metadata_id)
         self.statistics_deleted = True
+
+    def _statistic_id_row(self, statistic_id: str) -> int | None:
+        """Its ID in statistics_meta, read through the session: tables may not be there."""
+        table = StatisticsMeta.__table__
+        return self._session.scalar(select(table.c.id).where(table.c.statistic_id == statistic_id))
+
+    def entity_of_states(self, metadata_id: int) -> str | None:
+        """The entity whose recorded states have metadata_id."""
+        return self._session.scalar(select(StatesMeta.entity_id).where(StatesMeta.metadata_id == metadata_id))
+
+    def statistic_with_id(self, metadata_id: int) -> str | None:
+        table = StatisticsMeta.__table__
+        return self._session.scalar(select(table.c.statistic_id).where(table.c.id == metadata_id))
 
     def _written(self, metadata: dict) -> int:
         self.require_writable(metadata)

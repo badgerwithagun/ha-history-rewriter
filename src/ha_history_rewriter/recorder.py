@@ -132,11 +132,6 @@ class RecorderTables(ABC):
             raise RecorderError(f"The recorder has no statistics for {statistic_id}")
         return row["id"]
 
-    def holds_rows(self, statistic_id: str) -> bool:
-        """Whether the statistic has any hourly or 5-minute row."""
-        row = self.find_statistic(statistic_id)
-        return row is not None and any(self.rows(table, row["id"], limit=1) for table in (HOURLY_ROWS, FIVE_MINUTE_ROWS))
-
     def five_minute_rows(self, statistic_id: str, start: datetime, end: datetime) -> list[dict]:
         """Those starting from start until end, oldest first."""
         row = self.find_statistic(statistic_id)

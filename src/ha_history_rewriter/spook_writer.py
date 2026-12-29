@@ -85,6 +85,9 @@ class SpookWriter:
     def delete_statistic(self, statistic_id: str):
         raise UnsupportedStatisticError(f"{statistic_id}: see adds_and_deletes_statistics")
 
+    def holds_rows(self, statistic_id: str) -> bool:
+        raise UnsupportedStatisticError(f"{statistic_id}: see adds_and_deletes_statistics")
+
 
 def wait_until_cleared(
     tables: RecorderTables, statistic_id: str, start: datetime, end: datetime, timeout: float = CLEAR_TIMEOUT
