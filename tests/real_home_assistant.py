@@ -17,9 +17,11 @@ from websockets.sync.client import connect
 
 
 class RealHomeAssistant:
-    def __init__(self, config_dir: Path, time_zone: str):
+    def __init__(self, config_dir: Path, time_zone: str, recorder: dict | None = None):
+        """recorder is added to the recorder's configuration."""
         self.config_dir = config_dir
         self._time_zone = time_zone
+        self._recorder = recorder or {}
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
         with socket.socket() as free:
@@ -60,7 +62,7 @@ class RealHomeAssistant:
         recorder.async_initialize_recorder(hass)
         config = {
             "http": {"server_host": ["127.0.0.1"], "server_port": self._port},
-            "recorder": {"commit_interval": 0},
+            "recorder": {"commit_interval": 0} | self._recorder,
         }
         for component in ("homeassistant", "http", "recorder", "websocket_api", "history", "config"):
             assert await async_setup_component(hass, component, config), component

@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "History Rewriter",
-        "description": "Adds actions that replay a template sensor over its history. There is nothing to configure."
+        "description": "Adds actions that replay a template sensor over its history. There is nothing to configure. If Home Assistant's recorder uses an external database, such as MariaDB or PostgreSQL, only hourly statistics are changed."
       }
     }
   },

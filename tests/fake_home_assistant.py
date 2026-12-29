@@ -68,6 +68,7 @@ class FakeHomeAssistant:
         self.on_clear = []
         """Called with (statistic_id, start, end) for each range cleared, as the recorder's database would be."""
         self.command_failures: dict[str, dict] = {}
+        self.recorder_in_default_location = True
         self._server = None
         self._thread = None
 
@@ -138,6 +139,7 @@ class FakeHomeAssistant:
             "recorder/statistics_during_period": self._statistics_during_period,
             "call_service": self._call_service,
             "get_config": self._get_config,
+            "recorder/info": self._recorder_info,
             "get_states": self._get_states,
             "history/history_during_period": self._history_during_period,
             "recorder/adjust_sum_statistics": self._adjust_sum_statistics,
@@ -156,6 +158,9 @@ class FakeHomeAssistant:
     @staticmethod
     def _error(message, code, text):
         return {"id": message["id"], "type": "result", "success": False, "error": {"code": code, "message": text}}
+
+    def _recorder_info(self, message):
+        return {"db_in_default_location": self.recorder_in_default_location}
 
     def _get_config(self, message):
         return {"time_zone": self.time_zone, "version": self.ha_version, "unit_system": {"length": "km"}}

@@ -23,6 +23,7 @@ ha-history-rewriter comes in two parts:
   - [Input & output](#input--output)
   - [Settings](#settings)
   - [The recorder's database](#the-recorders-database)
+  - [External databases](#external-databases)
 - [Operations supported](#operations-supported)
   - [Export and restore](#export-and-restore)
   - [Backtest](#backtest)
@@ -54,7 +55,7 @@ These are for the CLI. The integration needs only Home Assistant 2026.12 or late
 - Home Assistant 2026.12 or later. Older versions can't clear part of a statistic, so the tool refuses to write to them.
 - [Spook](https://spook.boo/), for its `recorder.import_statistics` action. Home Assistant has no action of its own to write statistics.
 - A long-lived access token, from your Home Assistant profile's Security tab.
-- For `--recorder-db`: the recorder's database file, `home-assistant_v2.db`. Run the tool where Home Assistant's config folder is mounted, such as a terminal add-on on Home Assistant OS. Only the default SQLite database works.
+- For `--recorder-db`: the recorder's database file, `home-assistant_v2.db`. Run the tool where Home Assistant's config folder is mounted, such as a terminal add-on on Home Assistant OS. Only SQLite works: see [External databases](#external-databases).
 - Python 3.12 or later. `backtest` and `rewrite` render templates with Home Assistant's own engine, pinned to the version the tests run on, which needs Python 3.14.
 
 ## Quickstart
@@ -151,6 +152,22 @@ Home Assistant has an API for writing hourly statistics. It has none for 5-minut
 - **Rewrite's states:** one state at each change of the replay's value, with the attributes of the entity's latest state, or `unavailable` where the replay has no number. They replace the states the entity had in those hours. An entity the recorder has never recorded a state for gets none.
 - **Last state:** Home Assistant links an entity's next state to its latest one by ID, so the last state written takes the ID of the latest one it replaces. If a run or a restore leaves the period without states, the latest one stays, at the value from before the period.
 - **Waiting for the clear:** Home Assistant carries out a clear after it has answered. Before writing, the tool waits until the cleared rows are gone from the database, for up to 60 seconds.
+
+## External databases
+
+If you have moved the recorder to MariaDB, MySQL or PostgreSQL, both the command line and the integration still work, but change only hourly statistics. Those are the ones kept for good. Recorded states and 5-minute statistics are kept for 10 days by default, so history graphs of recent days show the old values until those are gone.
+
+| | Command line | Integration |
+|---|---|---|
+| Finds out by itself | yes, and says so on standard error | yes, and warns in Home Assistant's log at startup and on the sidebar page |
+| Recorded states | left as they are | left as they are |
+| 5-minute statistics | `rewrite` and `restore` leave the period's empty | left as they are |
+| Later totals | shifted, in hourly and 5-minute statistics | the same |
+| A rewrite or remap without an end | ends at the last whole hour that ended at least 15 minutes ago | the same |
+| Backups | hold hourly statistics alone | the same |
+
+- **Command line:** don't give `--recorder-db`. A `home-assistant_v2.db` left in the config folder from before the move is ignored.
+- **Backups made on SQLite:** `restore` in the integration puts back their hourly statistics, and adds a statistic that isn't in the external database. It can't check whether such a backup was moved from another sensor, so a typo in an edited entity ID adds a new statistic. It can't `undo` a run made on SQLite, or restore a backup of recorded states alone.
 
 # Operations supported
 
@@ -437,7 +454,7 @@ Puts back what a `rewrite` or `remap` replaced, for each backup in the files, in
 
 # Home Assistant Integration
 
-The `history_rewriter` integration backtests, rewrites, remaps, exports and restores history from inside Home Assistant, with no access token, no Spook and no command line. It needs Home Assistant 2026.12 or later, and writes only to the default SQLite database.
+The `history_rewriter` integration backtests, rewrites, remaps, exports and restores history from inside Home Assistant, with no access token, no Spook and no command line. It needs Home Assistant 2026.12 or later. If the recorder uses an external database, such as MariaDB or PostgreSQL, it changes only hourly statistics (see [External databases](#external-databases)).
 
 [![Open your Home Assistant instance and open a repository in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=badgerwithagun&repository=ha-history-rewriter&category=integration)
 
@@ -520,7 +537,7 @@ data:
 response_variable: rewrite
 ```
 
-- **Period:** as for the command line with `--recorder-db` (see [Rewrite](#rewrite)). Without `end`, it runs to now, and replaces recent states and 5-minute statistics too. It can run at any time in the hour.
+- **Period:** as for the command line with `--recorder-db` (see [Rewrite](#rewrite)). Without `end`, it runs to now, and replaces recent states and 5-minute statistics too, except on an [external database](#external-databases). It can run at any time in the hour.
 - **`utility_meters`:** a mapping of statistic ID to cycle, or to nothing for a meter that never resets. **`energy_costs`:** a mapping of statistic ID to a price per unit, or to a price sensor.
 - **Response:** `backup`, the name to give `undo`; `statistics`, with the hours overwritten, added and cleared in each; and what `backtest` gives. A dry run lists in `refusals` why a write would be refused.
 - **All or nothing:** each write is one transaction on the recorder's own thread. If anything fails, or Home Assistant stops part way, no history changes. States recorded meanwhile wait for it: rewriting 15 months with 10 days of states took 2 seconds on a fast machine.
@@ -564,4 +581,4 @@ data:
 - **`export`** takes a `statistic_id`, and optional `start` and `end` on the hour in UTC. It saves the hourly statistics with the recorded states and 5-minute statistics, by default from the first hour to the last whole one. It responds with the `backup` name.
 - **`restore`** takes a `backup` name, and replaces its period with what it holds. It first saves what is there now as another backup, named in `replaced`: restore that one to go back. It refuses if the statistic's unit has changed since the backup was made.
 - **Deleted statistics:** if the statistic has been deleted since the backup, for example from a repair, `restore` adds it back with the backup's metadata (source, name, unit, unit class and kind of mean), under its old ID if that is free, or a new one if another statistic has been given it since. Backups from before they held the unit class get the one Home Assistant gives the unit. Into a statistic that exists, `restore` writes rows only and leaves its metadata as it is. The backup named in `replaced` then records the statistic as absent: restoring it deletes the statistic again, unless it has rows outside the backup's period. Only the integration does this: the command line's `restore` refuses a deleted statistic.
-- **Moving history to another sensor:** edit the backup as [above](#moving-history-to-another-sensor). Only its hourly statistics are restored, as its recorded states are the old sensor's. The new sensor must have statistics of its own already: `restore` refuses to add one from a backup whose recorded states are another sensor's. A backup without states can't be told apart, so check the entity ID: a typo adds a new statistic under it.
+- **Moving history to another sensor:** edit the backup as [above](#moving-history-to-another-sensor). Only its hourly statistics are restored, as its recorded states are the old sensor's. The new sensor must have statistics of its own already: `restore` refuses to add one from a backup whose recorded states are another sensor's. A backup without states can't be told apart, nor can any on an [external database](#external-databases), so check the entity ID: a typo adds a new statistic under it.

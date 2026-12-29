@@ -21,7 +21,7 @@ from .backup import CIRCULAR_MEAN, PendingLog, append_to_log, backup_id, export_
 from .hours import on_the_hour
 from .reader import HistoryReader
 from .recorder import RecorderTables
-from .rewrite import RECORDER_MARGIN, RewriteError, _row_before, _shift_sums
+from .rewrite import RewriteError, _row_before, _shift_sums, last_settled_hour
 
 if TYPE_CHECKING:
     from .writer import HistoryWriter
@@ -170,7 +170,7 @@ def plan_remap(
         hourly_end = (tables.compiled_until() or now).replace(minute=0, second=0, microsecond=0)
     else:
         period_end = on_the_hour("The period's end", period_end, RemapError, ", or left out to run to now")
-        latest = (now - RECORDER_MARGIN).replace(minute=0, second=0, microsecond=0)
+        latest = last_settled_hour(now)
         if period_end > latest:
             raise RemapError(f"The period must end by {latest.isoformat()}, or be left out to run to now")
         cutoff = hourly_end = period_end

@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from ha_history_rewriter.rewrite import last_settled_hour
 from real_home_assistant import RealHomeAssistant
 
 TEMPLATE = """
@@ -21,9 +22,9 @@ template:
         state_class: total_increasing
         state: "{{ states('sensor.meter') | float / 500 }}"
 """
-THIS_HOUR = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
-HOURS = [THIS_HOUR - timedelta(hours=age) for age in range(48, 0, -1)]
-RECENT = [THIS_HOUR - timedelta(minutes=5 * age) for age in range(60, 0, -1)]
+HISTORY_END = last_settled_hour(datetime.now(timezone.utc))
+HOURS = [HISTORY_END - timedelta(hours=age) for age in range(48, 0, -1)]
+RECENT = [HISTORY_END - timedelta(minutes=5 * age) for age in range(60, 0, -1)]
 LEVEL, ENERGY, DAILY, COST = "sensor.level", "sensor.energy", "sensor.energy_daily", "sensor.energy_cost"
 
 
@@ -154,7 +155,7 @@ def test_a_failure_before_the_commit_changes_nothing_and_the_recorder_carries_on
 
 def test_a_dry_run_gives_the_counts_of_the_write(home_assistant):
     before = history(home_assistant)
-    end = THIS_HOUR - timedelta(hours=3)
+    end = HISTORY_END - timedelta(hours=3)
     dry_run = run(home_assistant, "rewrite", entity_id=LEVEL, end=end.isoformat())
     assert history(home_assistant) == before
     assert (dry_run["written"], dry_run["refusals"]) == (False, [])
@@ -167,7 +168,7 @@ def test_a_dry_run_gives_the_counts_of_the_write(home_assistant):
 def test_utility_meters_and_energy_costs_follow_the_new_sum_and_later_sums_carry_on(home_assistant):
     before = history(home_assistant)
     result = run(
-        home_assistant, "rewrite", entity_id=ENERGY, end=(THIS_HOUR - timedelta(hours=10)).isoformat(),
+        home_assistant, "rewrite", entity_id=ENERGY, end=(HISTORY_END - timedelta(hours=10)).isoformat(),
         start=HOURS[1].isoformat(), statistics_only=True, write=True,
         utility_meters={DAILY: "daily"}, energy_costs={COST: 0.25},
     )
@@ -188,7 +189,7 @@ def test_a_restore_puts_back_an_export(home_assistant):
     before = history(home_assistant)
     exported = run(home_assistant, "export", statistic_id=LEVEL)
     assert exported["exported"]["hours"] == 48 and exported["exported"]["states"] > 0
-    run(home_assistant, "rewrite", entity_id=LEVEL, end=THIS_HOUR.isoformat(), write=True)
+    run(home_assistant, "rewrite", entity_id=LEVEL, end=HISTORY_END.isoformat(), write=True)
 
     restored = run(home_assistant, "restore", backup=exported["backup"])
 
@@ -253,17 +254,6 @@ def test_an_untested_recorder_database_is_only_read(home_assistant):
         recorder.schema_version = tested_version
 
 
-def test_a_dry_run_on_another_database_gives_the_replay_and_the_refusal(home_assistant, monkeypatch):
-    from homeassistant.components.recorder import get_instance
-
-    monkeypatch.setitem(vars(get_instance(home_assistant.hass)), "dialect_name", "mysql")
-    result = run(home_assistant, "rewrite", entity_id=LEVEL)
-    [refusal] = result["refusals"]
-    assert "mysql" in refusal
-    assert result["statistics"][0]["hours_overwritten"] == 48
-    assert home_assistant.request(result["chart"])[0] == 200
-
-
 def test_a_failure_after_the_commit_neither_fails_the_run_nor_blocks_the_next(home_assistant, monkeypatch):
     from custom_components.history_rewriter import recorder_runs
 
@@ -272,7 +262,7 @@ def test_a_failure_after_the_commit_neither_fails_the_run_nor_blocks_the_next(ho
 
     monkeypatch.setattr(recorder_runs, "get_short_term_statistics_run_cache", fail)
     before = history(home_assistant)
-    end = (THIS_HOUR - timedelta(hours=3)).isoformat()
+    end = (HISTORY_END - timedelta(hours=3)).isoformat()
     backup = run(home_assistant, "rewrite", entity_id=LEVEL, end=end, write=True)["backup"]
     assert history(home_assistant) != before
     run(home_assistant, "undo", backup=backup)

@@ -11,6 +11,7 @@ import pytest
 import yaml
 from playwright.sync_api import expect, sync_playwright
 
+from ha_history_rewriter.rewrite import last_settled_hour
 from real_home_assistant import RealHomeAssistant
 
 TEMPLATES = """
@@ -40,8 +41,8 @@ template:
 """
 TIME_ZONE = "Asia/Tokyo"
 """Away from UTC all year, so that a time read in the wrong zone shows."""
-THIS_HOUR = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
-HOURS = [THIS_HOUR - timedelta(hours=age) for age in range(48, 0, -1)]
+HISTORY_END = last_settled_hour(datetime.now(timezone.utc))
+HOURS = [HISTORY_END - timedelta(hours=age) for age in range(48, 0, -1)]
 CHANGED = 30
 """How many of the hours were recorded with the definition before this one."""
 HEAT, ORPHAN = "sensor.heat_output", "sensor.orphan"
@@ -149,7 +150,7 @@ def hourly_means(home_assistant, statistic_id=HEAT) -> list[float]:
 def hourly(home_assistant, statistic_id, kind) -> list[float]:
     reply = home_assistant.command({
         "type": "recorder/statistics_during_period", "statistic_ids": [statistic_id], "period": "hour",
-        "start_time": HOURS[0].isoformat(), "end_time": THIS_HOUR.isoformat(), "types": [kind],
+        "start_time": HOURS[0].isoformat(), "end_time": HISTORY_END.isoformat(), "types": [kind],
     })
     return [row[kind] for row in reply["result"][statistic_id]]
 

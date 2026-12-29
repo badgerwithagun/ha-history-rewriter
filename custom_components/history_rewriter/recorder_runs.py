@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from homeassistant.components.recorder import Recorder, get_instance
+from homeassistant.components.recorder.const import SupportedDialect
 from homeassistant.components.recorder.statistics import get_short_term_statistics_run_cache
 from homeassistant.components.recorder.tasks import RecorderTask
 from homeassistant.core import HomeAssistant
@@ -26,6 +27,7 @@ from .session_writer import RecorderSessions
 _LOGGER = logging.getLogger(__name__)
 TESTED_SCHEMA_VERSIONS = (53,)
 """The recorder's tables are internal to Home Assistant, and a new version may change what a write must do."""
+DATABASE_NAMES = {SupportedDialect.MYSQL: "MariaDB or MySQL", SupportedDialect.POSTGRESQL: "PostgreSQL"}
 
 
 @dataclass(slots=True)
@@ -61,11 +63,25 @@ class RunTask(RecorderTask):
             self.done.set_result(result)
 
 
+def uses_external_database(hass: HomeAssistant) -> bool:
+    return get_instance(hass).dialect_name != SupportedDialect.SQLITE
+
+
+def external_database_warning(hass: HomeAssistant) -> str | None:
+    """What a run leaves out if the recorder isn't on SQLite."""
+    if not uses_external_database(hass):
+        return None
+    dialect = get_instance(hass).dialect_name
+    return (
+        f"Home Assistant's recorder uses an external database ({DATABASE_NAMES.get(dialect, 'not SQLite')}), where "
+        "History Rewriter changes only hourly statistics. Recorded states and 5-minute statistics, which Home Assistant "
+        "keeps for 10 days by default, stay as they are, and a run to now ends at the last whole hour."
+    )
+
+
 def write_refusal(hass: HomeAssistant) -> str | None:
     """Why this Home Assistant's recorder can't be written to."""
     recorder = get_instance(hass)
-    if recorder.dialect_name != "sqlite":
-        return f"Only a SQLite recorder database can be written to, and this one is {recorder.dialect_name}"
     if recorder.migration_in_progress:
         return "The recorder's database is being upgraded: try again when that is done"
     if recorder.schema_version not in TESTED_SCHEMA_VERSIONS:

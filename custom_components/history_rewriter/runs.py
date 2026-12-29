@@ -12,8 +12,8 @@ from homeassistant.util import dt as dt_util
 from .const import CONF_FOLDER, DEFAULT_FOLDER, DOMAIN
 from .ha_history_rewriter.plan_json import plan_from_json
 from .ha_history_rewriter.remap import RemapWrite
-from .ha_history_rewriter.rewrite import StatisticWrite
-from .recorder_runs import async_read, async_write, write_refusal
+from .ha_history_rewriter.rewrite import StatisticWrite, last_settled_hour
+from .recorder_runs import async_read, async_write, uses_external_database, write_refusal
 from .replay import Replays
 from .run_folder import BackupFile, backup_counts
 
@@ -53,6 +53,8 @@ async def async_rewrite(
         refusal = write_refusal(hass)
         if refusal and write:
             raise ServiceValidationError(refusal)
+        if request["end"] is None and uses_external_database(hass):
+            request = request | {"end": last_settled_hour(dt_util.utcnow())}
         result = await replays.async_replay(request, on_progress)
         if write:
             backup, writes = await async_write(hass, folder, lambda runs: runs.rewrite(plan_from_json(result["plan"])))
