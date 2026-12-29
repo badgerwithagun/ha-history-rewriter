@@ -580,7 +580,8 @@ def wait_for_backups_that_fit(page, in_one_line):
     """Waits, as a resize takes a moment to hide the sidebar, and a newer list replaces the one shown."""
     page.page.wait_for_function("""([page, inOneLine]) => {
         const table = page.shadowRoot.querySelector(".backups table");
-        const exported = [...table.rows].find((row) => row.textContent.includes("Dial"));
+        const exported = [...table?.rows ?? []].find((row) => row.textContent.includes("Dial"));
+        if (!exported) return false;
         const [name, period, made] = [...exported.cells].map((cell) => cell.getBoundingClientRect().y);
         return (inOneLine ? name === period && period === made : name < period && period < made)
             && table.scrollWidth <= table.parentElement.clientWidth;
