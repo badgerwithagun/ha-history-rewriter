@@ -19,6 +19,8 @@ test = [
     "home-assistant-frontend==20261125.7",
     # Drives the sidebar page in the Chrome that is installed, or the one CHROMIUM gives the path of
     "playwright>=1.50",
+    # For running tests/test_external_database.py on PostgreSQL and MariaDB
+    "psycopg2-binary>=2.9", "PyMySQL>=1.1",
 ]
 
 [project.scripts]

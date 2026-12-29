@@ -118,6 +118,7 @@ class SessionWriter:
     """A HistoryWriter. written_metadata_ids gathers the recorder's IDs of the statistics it has written.
 
     statistics_deleted is whether it has deleted any, which the recorder's cache of their metadata still holds.
+    Outside SQLite it leaves recorded states and the 5-minute rows it can't back up as they are: tables is None.
     """
 
     ha_version = __version__
@@ -125,12 +126,13 @@ class SessionWriter:
 
     def __init__(self, session: Session):
         self._session = session
-        self.tables = SessionTables(session)
+        self._tables = SessionTables(session)
+        self.tables = self._tables if _is_sqlite(session) else None
         self.written_metadata_ids: set[int] = set()
         self.statistics_deleted = False
 
     def get_statistics_metadata(self, statistic_id: str) -> dict:
-        row = self.tables.find_statistic(statistic_id)
+        row = self._tables.find_statistic(statistic_id)
         if row is None:
             raise UnknownStatisticError(f"No statistics found for {statistic_id}")
         return {
@@ -147,12 +149,12 @@ class SessionWriter:
         self, statistic_id: str, start: datetime, end: datetime, units: dict[str, str] | None = None
     ) -> list[dict]:
         """Always in the statistic's own unit."""
-        metadata_id = self.tables.statistic_metadata_id(statistic_id)
+        metadata_id = self._tables.statistic_metadata_id(statistic_id)
         return [
             {column: row[column] for column in ROW_COLUMNS}
             | {"start": row["start_ts"] * 1000,
                "last_reset": None if row["last_reset_ts"] is None else row["last_reset_ts"] * 1000}
-            for row in self.tables.rows(HOURLY_ROWS, metadata_id, start.timestamp(), end.timestamp())
+            for row in self._tables.rows(HOURLY_ROWS, metadata_id, start.timestamp(), end.timestamp())
         ]
 
     def refusal(self, statistic_id: str) -> None:
@@ -176,9 +178,9 @@ class SessionWriter:
         self, metadata: dict, start: datetime, end: datetime, rows: list[dict], recent: Snapshot | None = None
     ) -> float | None:
         metadata_id = self._written(metadata)
-        for table in (HOURLY_ROWS, FIVE_MINUTE_ROWS):
-            old_rows = self.tables.rows(table, metadata_id, first_whole_hour(start).timestamp(), end.timestamp())
-            self.tables.delete_rows(table, [row["id"] for row in old_rows])
+        for table in (HOURLY_ROWS, FIVE_MINUTE_ROWS) if self.tables else (HOURLY_ROWS,):
+            old_rows = self._tables.rows(table, metadata_id, first_whole_hour(start).timestamp(), end.timestamp())
+            self._tables.delete_rows(table, [row["id"] for row in old_rows])
         self.write_hours(metadata, rows)
         return None if recent is None else self.tables.replace(recent, hours_from=end)
 
@@ -188,25 +190,26 @@ class SessionWriter:
             return
         starts = [_timestamp(row["start"]) for row in rows]
         existing = {
-            row["start_ts"]: row for row in self.tables.rows(HOURLY_ROWS, metadata_id, min(starts), max(starts) + 1)
+            row["start_ts"]: row for row in self._tables.rows(HOURLY_ROWS, metadata_id, min(starts), max(starts) + 1)
         }
         new_rows = [
             {column: row.get(column) for column in ROW_COLUMNS}
             | {"metadata_id": metadata_id, "start_ts": start, "last_reset_ts": _timestamp(row.get("last_reset"))}
             for start, row in zip(starts, rows)
         ]
-        self.tables.update_rows(
+        self._tables.update_rows(
             HOURLY_ROWS, [existing[row["start_ts"]] | row for row in new_rows if row["start_ts"] in existing]
         )
         created = datetime.now().timestamp()
-        self.tables.insert_rows(
+        self._tables.insert_rows(
             HOURLY_ROWS, [row | {"created_ts": created} for row in new_rows if row["start_ts"] not in existing]
         )
 
     def shift_sums(self, metadata: dict, start: datetime, adjustment: float):
         metadata_id = self._written(metadata)
+        # On any database, as the recorder carries a total on from its latest 5-minute row
         for table in (HOURLY_ROWS, FIVE_MINUTE_ROWS):
-            self.tables.add_to_sums(table, metadata_id, start.timestamp(), adjustment)
+            self._tables.add_to_sums(table, metadata_id, start.timestamp(), adjustment)
 
     def stored_name(self, metadata: dict) -> str | None:
         """Names aren't written."""
@@ -273,7 +276,7 @@ class SessionWriter:
 
     def _written(self, metadata: dict) -> int:
         self.require_writable(metadata)
-        metadata_id = self.tables.statistic_metadata_id(metadata["statistic_id"])
+        metadata_id = self._tables.statistic_metadata_id(metadata["statistic_id"])
         self.written_metadata_ids.add(metadata_id)
         return metadata_id
 

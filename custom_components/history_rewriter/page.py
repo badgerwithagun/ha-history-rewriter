@@ -106,12 +106,14 @@ async def async_set_up_page(hass: HomeAssistant):
     _register_commands(hass, PageRuns(hass))
 
 
-async def async_show_page(hass: HomeAssistant):
+async def async_show_page(hass: HomeAssistant, warning: str | None):
+    """warning is shown above every tab."""
     # Browsers keep the script for a month, so a new version needs a new address
     version = await hass.async_add_executor_job(lambda: hashlib.sha256(SCRIPT.read_bytes()).hexdigest()[:12])
     await panel_custom.async_register_panel(
         hass, URL_PATH, "history-rewriter-page", sidebar_title="History Rewriter",
         sidebar_icon="mdi:chart-timeline-variant", module_url=f"{SCRIPT_URL}?{version}", require_admin=True,
+        config={"warning": warning},
     )
 
 

@@ -61,6 +61,10 @@ class HomeAssistantClient(CommandReader):
             end_time=end.isoformat(),
         )
 
+    def recorder_is_in_config_folder(self) -> bool:
+        """Whether the recorder uses home-assistant_v2.db in the config folder, and no other database."""
+        return self._command("recorder/info")["db_in_default_location"]
+
     def _command(self, command_type: str, **fields):
         message_id = next(self._message_ids)
         self._connection.send(json.dumps({"id": message_id, "type": command_type, **fields}))

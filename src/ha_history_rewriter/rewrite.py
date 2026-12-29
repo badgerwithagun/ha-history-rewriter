@@ -49,6 +49,11 @@ class RewriteError(Exception):
     pass
 
 
+def last_settled_hour(now: datetime) -> datetime:
+    """The latest end of a period that the recorder has finished compiling."""
+    return (now - RECORDER_MARGIN).astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
+
+
 @dataclass(frozen=True, kw_only=True)
 class StatisticWrite:
     statistic_id: str
@@ -245,9 +250,9 @@ def plan_rewrite(
     period_start = on_the_hour("The period's start", period_start, RewriteError)
     period_end = on_the_hour("The period's end", period_end, RewriteError)
     if states_until is None:
-        latest_end = started - RECORDER_MARGIN
-        period_end = min(period_end, latest_end.replace(minute=0, second=0, microsecond=0))
+        period_end = min(period_end, last_settled_hour(started))
         if period_end <= period_start:
+            latest_end = started - RECORDER_MARGIN
             raise RewriteError(f"The period must end before {latest_end.isoformat()}, 15 minutes ago, on the hour")
     elif period_end <= period_start:
         raise RewriteError("The period holds no complete hour")
