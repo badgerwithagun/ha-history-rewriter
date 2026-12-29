@@ -217,17 +217,6 @@ def test_an_untested_recorder_database_is_only_read(home_assistant):
         recorder.schema_version = tested_version
 
 
-def test_a_dry_run_on_another_database_gives_the_replay_and_the_refusal(home_assistant, monkeypatch):
-    from homeassistant.components.recorder import get_instance
-
-    monkeypatch.setitem(vars(get_instance(home_assistant.hass)), "dialect_name", "mysql")
-    result = run(home_assistant, "rewrite", entity_id=LEVEL)
-    [refusal] = result["refusals"]
-    assert "mysql" in refusal
-    assert result["statistics"][0]["hours_overwritten"] == 48
-    assert home_assistant.request(result["chart"])[0] == 200
-
-
 def test_a_failure_after_the_commit_neither_fails_the_run_nor_blocks_the_next(home_assistant, monkeypatch):
     from custom_components.history_rewriter import recorder_runs
 

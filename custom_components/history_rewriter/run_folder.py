@@ -20,7 +20,8 @@ from .ha_history_rewriter.reader import UnknownStatisticError, first_hour
 from .ha_history_rewriter.recorder import RecorderError, RecorderTables, is_first_format, saved_snapshot
 from .ha_history_rewriter.remap import RemapPlan, RemapResult, apply_remap, plan_remap, preview_remap
 from .ha_history_rewriter.rewrite import (
-    COMPILED_AFTER, RewriteError, RewritePlan, StatisticWrite, apply_rewrite, preview_rewrite, run_of, undo,
+    COMPILED_AFTER, RewriteError, RewritePlan, StatisticWrite, apply_rewrite, last_settled_hour, preview_rewrite, run_of,
+    undo,
 )
 from .session_writer import RecorderSessions, SessionWriter
 
@@ -85,6 +86,11 @@ class RunFolder:
         if not self._log.is_file():
             raise RewriteError(f"There is no log at {self._log}, which undo needs")
         with self._run("undo", name) as (writer, log):
+            if writer.tables is None and any("recorder" in backup for backup in backups):
+                raise RewriteError(
+                    f"{name} holds recorded states and 5-minute statistics, which can't be put back in an external "
+                    "database: restore it instead, for its hourly statistics alone"
+                )
             for backup in backups:
                 undo(writer, backup, log)
         return backups
@@ -110,10 +116,14 @@ class RunFolder:
         backups = self._backups(name)
         with self._new_backup(backups[0]["statistic_id"]) as (replaced, stream):
             with self._run("restore", name) as (writer, log):
+                if writer.tables is None and any(is_states_only(backup) for backup in backups):
+                    raise RecorderError(
+                        f"{name} holds only recorded states, which can't be put back in an external database"
+                    )
                 for backup in backups:
                     start, end = (datetime.fromisoformat(backup[time]) for time in ("period_start", "period_end"))
                     if not _holds_own_states(backup, writer.tables):
-                        # Moved from another sensor: the states and 5-minute rows are still that one's
+                        # Another sensor's, if the backup was moved from it, or not for an external database
                         backup.pop("recorder", None)
                     replaces = export_statistic(writer, backup["statistic_id"], start, end, writer.tables)
                     if "recorder" in backup:
@@ -279,6 +289,8 @@ def _plan_remap(
     now = datetime.now(timezone.utc)
     if (start := start or first_hour(writer, statistic_id, end or now)) is None:
         raise UnknownStatisticError(f"{statistic_id} has no statistics before {(end or now).isoformat()}: give a start")
+    if end is None and writer.tables is None:
+        end = last_settled_hour(now)
     return plan_remap(writer, table, statistic_id, start, end, sums=sums, tables=writer.tables, now=now)
 
 
@@ -317,9 +329,9 @@ def _holds(writer: SessionWriter, backup: dict, made_by_remap: bool) -> bool | N
     return None if purged else True
 
 
-def _holds_own_states(backup: dict, tables: RecorderTables) -> bool:
+def _holds_own_states(backup: dict, tables: RecorderTables | None) -> bool:
     saved = backup.get("recorder")
-    if saved is None:
+    if saved is None or tables is None:
         return False
     statistic_id = backup["statistic_id"]
     if is_first_format(saved):

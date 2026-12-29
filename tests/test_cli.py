@@ -136,6 +136,23 @@ def test_rewrite_runs_to_now_with_the_recorder_database_in_the_config_folder(mil
     assert "5-minute rows and states to" in capsys.readouterr().err
 
 
+def test_a_database_left_in_the_config_folder_is_ignored_once_the_recorder_uses_another(
+    millimetres, monkeypatch, tmp_path, capsys
+):
+    config_dir = tmp_path / "config"
+    write_config(config_dir, packages={"distance.yaml": MILLIMETRES_TEMPLATE})
+    left = make_recorder(config_dir / "home-assistant_v2.db", [("sensor.distance_millimetres", 0.0, "1")], [])
+    before = left.read_bytes()
+    millimetres.recorder_in_default_location = False
+
+    assert run(millimetres, monkeypatch, "rewrite", "--sensor", "sensor.distance_millimetres", "--config-dir",
+               str(config_dir), "--write", "--backup", str(tmp_path / "backup"), "--log-file", str(tmp_path / "log")) == 0
+
+    assert stored_means(millimetres, "sensor.distance_millimetres") == {9: 512.0, 10: 514.0, 11: 520.0}
+    assert left.read_bytes() == before
+    assert "The recorder uses another database" in capsys.readouterr().err
+
+
 def test_remap_reads_the_table_from_stdin_and_takes_the_period_from_the_statistic(
     home_assistant, monkeypatch, tmp_path, capsys
 ):

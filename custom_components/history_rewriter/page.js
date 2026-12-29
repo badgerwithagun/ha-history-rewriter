@@ -16,6 +16,7 @@ const STYLE = `
   main { display: grid; grid-template-columns: minmax(0, 440px) minmax(0, 1fr); gap: 16px; padding: 16px;
     max-width: 1400px; align-items: start; }
   @media (max-width: 1000px) { main { grid-template-columns: minmax(0, 1fr); } }
+  nav + ha-alert { display: block; margin: 16px 16px 0; }
   .content { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; padding: 16px; }
   .pair { display: grid; grid-template-columns: minmax(0, 1fr) 150px; gap: 8px; align-items: end; }
   .buttons { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: flex-end; }
@@ -979,7 +980,9 @@ class HistoryRewriterPage extends HTMLElement {
     this.shadowRoot.append(
       element("style", { textContent: STYLE }),
       element("header", {}, this.#menuButton, "History Rewriter"),
-      this.#navigation, this.#main,
+      this.#navigation,
+      ...(this.panel?.config?.warning ? [alertOf("warning", this.panel.config.warning)] : []),
+      this.#main,
     );
     this.#show(this.#tabs[0]);
     this.#reportMissingElements();

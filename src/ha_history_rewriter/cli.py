@@ -149,12 +149,19 @@ def _add_default_recorder_argument(command: argparse.ArgumentParser, purpose: st
     )
 
 
-def _default_recorder(arguments: argparse.Namespace):
+def _default_recorder(arguments: argparse.Namespace, access_token: str):
     """The recorder's database in the config folder, unless another is given."""
-    if arguments.recorder_db is None and (default := arguments.config_dir / "home-assistant_v2.db").is_file():
-        arguments.recorder_db = default
-    if arguments.recorder_db is None:
+    if arguments.recorder_db is not None:
+        return
+    default = arguments.config_dir / "home-assistant_v2.db"
+    if not default.is_file():
         _log(f"No recorder database at {arguments.config_dir}: hourly rows only, without --recorder-db")
+        return
+    with HomeAssistantClient.connect(arguments.url, access_token) as client:
+        if client.recorder_is_in_config_folder():
+            arguments.recorder_db = default
+        else:
+            _log(f"The recorder uses another database than {default}: hourly rows only, without --recorder-db")
 
 
 def _add_period_arguments(command: argparse.ArgumentParser, default_end: str):
@@ -210,11 +217,11 @@ def main(argv: list[str] | None = None) -> int:
     if not access_token:
         print("Set HA_TOKEN to a long-lived access token.", file=sys.stderr)
         return 2
-    if arguments.command in ("export", "rewrite", "remap"):
-        _default_recorder(arguments)
-    if arguments.command == "remap" and arguments.write and arguments.end is None and arguments.recorder_db:
-        _wait_for_write_window()
     try:
+        if arguments.command in ("export", "rewrite", "remap"):
+            _default_recorder(arguments, access_token)
+        if arguments.command == "remap" and arguments.write and arguments.end is None and arguments.recorder_db:
+            _wait_for_write_window()
         return _run(arguments, access_token)
     except (
         AuthenticationError, HomeAssistantError, UnknownStatisticError, UnsupportedStatisticError,
@@ -435,13 +442,13 @@ def _wait_for_write_window():
 def _remap(client: HomeAssistantClient, arguments: argparse.Namespace) -> int:
     from .command_line_runs import remap
     from .remap import RemapError
-    from .rewrite import RECORDER_MARGIN, RewriteError
+    from .rewrite import RewriteError, last_settled_hour
 
     try:
         now = datetime.now(timezone.utc)
         end = arguments.end
         if end is None and arguments.recorder_db is None:
-            end = (now - RECORDER_MARGIN).replace(minute=0, second=0, microsecond=0)
+            end = last_settled_hour(now)
         start = arguments.start or first_hour(client, arguments.sensor, end or now)
         if start is None:
             raise RemapError(f"{arguments.sensor} has no statistics: give --start")
