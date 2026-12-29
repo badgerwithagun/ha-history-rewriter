@@ -12,6 +12,7 @@ import pytest
 from playwright.sync_api import expect
 from sqlalchemy import insert, select
 
+from ha_history_rewriter.rewrite import last_settled_hour
 from real_home_assistant import RealHomeAssistant
 from test_page import browser, choose_sensor, page, preview  # noqa: F401
 
@@ -30,9 +31,9 @@ template:
         state: "{{ states('sensor.meter') | float / 500 }}"
 """
 DATABASE_URL = os.environ.get("RECORDER_DB_URL")
-THIS_HOUR = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
-HOURS = [THIS_HOUR - timedelta(hours=age) for age in range(48, 0, -1)]
-RECENT = [THIS_HOUR - timedelta(minutes=5 * age) for age in range(60, 0, -1)]
+HISTORY_END = last_settled_hour(datetime.now(timezone.utc))
+HOURS = [HISTORY_END - timedelta(hours=age) for age in range(48, 0, -1)]
+RECENT = [HISTORY_END - timedelta(minutes=5 * age) for age in range(60, 0, -1)]
 LEVEL, ENERGY = "sensor.level", "sensor.energy"
 END = HOURS[-6]
 """Within the hours that have 5-minute rows."""
@@ -216,11 +217,8 @@ def test_a_rewrite_to_now_changes_hourly_statistics_alone_and_undo_puts_them_bac
 
     result = run(home_assistant, "rewrite", entity_id=LEVEL, write=True)
     [counts] = result["statistics"]
-    hours = counts["hours_overwritten"]
-    # The hour that has just ended may not be compiled yet
-    assert hours in (47, 48) and (counts["five_minute_rows"], counts["states"]) == (0, 0)
-    means = list(hourly(home_assistant, LEVEL).values())
-    assert means[:hours] == [500.0 + 10 * i for i in range(hours)] and means[hours:] == [1.0] * (48 - hours)
+    assert [counts[name] for name in ("hours_overwritten", "five_minute_rows", "states")] == [48, 0, 0]
+    assert list(hourly(home_assistant, LEVEL).values()) == [500.0 + 10 * i for i in range(48)]
     assert (five_minutes(home_assistant, LEVEL), recorded_states(home_assistant)) == (five_minute_rows, states)
 
     run(home_assistant, "undo", backup=result["backup"])
@@ -252,9 +250,9 @@ def test_a_remap_to_now_changes_hourly_statistics_alone_and_undo_puts_them_back(
     result = run(home_assistant, "remap", **request, write=True)
 
     level, energy = result["statistics"]
-    assert level["hours"] == energy["hours"] >= 47
+    assert level["hours"] == energy["hours"] == 48
     assert not any(counts[name] for counts in (level, energy) for name in ("five_minute_rows", "states"))
-    assert list(hourly(home_assistant, LEVEL).values())[:47] == [2.0] * 47
+    assert list(hourly(home_assistant, LEVEL).values()) == [2.0] * 48
     assert recorded_states(home_assistant) == before[-1]
 
     run(home_assistant, "undo", backup=result["backup"])
