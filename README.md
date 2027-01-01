@@ -4,14 +4,12 @@
 
 Have you ever fixed a bug in a Home Assistant template sensor, or changed the formula behind one, then had to resign yourself to waiting for weeks to see if the new definition works, and to get used to the old history being wrong? No longer!
 
+https://github.com/user-attachments/assets/d3aaea8e-fc24-46b2-a388-67f94443ff83
+
 ha-history-rewriter comes in two parts:
 
 * A Python CLI which allows you to backtest your new template against old data to confirm that it does what it's supposed to do, to rewrite your history to look as if the new definition had always been active, and to update history to reflect other changes, such as moving the history from one sensor to another.
 * A Home Assistant integration which allows you to do all this from the comfort of the Home Assistant UI.
-
-![The History Rewriter page in Home Assistant, after a rewrite. A solar power sensor's template once left out the west panels. The chart shows its history before, with the east panels alone, and now, with both.](docs/sidebar-page.png)
-
-*This sensor's template used to count only the east panels. The rewrite added the west ones to the days before it was fixed.*
 
 # Table of contents
 
