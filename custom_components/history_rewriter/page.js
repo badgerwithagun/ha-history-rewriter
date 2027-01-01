@@ -478,7 +478,7 @@ class RecalculateTab extends PreviewedTab {
       ...this.definitionFields(),
       ...this.fixedValueFields(),
       ...this.followingFields(),
-      element("div", { className: "buttons" }, this.definitionButton(), this.previewButton()),
+      element("div", { className: "buttons" }, element("span"), this.previewButton()),
     ];
   }
 
@@ -494,6 +494,7 @@ class RecalculateTab extends PreviewedTab {
       return [
         element("h2", {}, "Definition to try"), editor,
         element("div", { className: "note" }, "This doesn't change the sensor's own definition."),
+        this.definitionButton("Use the saved one", undefined),
       ];
     }
     if (!this.configured) return [element("div", { className: "note" }, "Reading the sensor's definition")];
@@ -502,22 +503,16 @@ class RecalculateTab extends PreviewedTab {
       element("h2", {}, "Definition"),
       element("div", { className: "note" }, "The one saved in your configuration now"),
       element("pre", { id: "definition", textContent: this.configured.text }),
+      this.definitionButton("Try a different one", this.configured.text),
     ];
   }
 
-  definitionButton() {
-    if (this.edited !== undefined) {
-      return this.button("Use the saved one", () => {
-        this.edited = undefined;
-        this.fixedValues = [];
-        this.changed(true);
-      }, { appearance: "plain" });
-    }
-    if (!this.configured?.text) return element("span");
-    return this.button("Try a different one", () => {
-      this.edited = this.configured.text;
+  definitionButton(label, edited) {
+    return element("div", { className: "buttons" }, this.button(label, () => {
+      this.edited = edited;
+      if (edited === undefined) this.fixedValues = [];
       this.changed(true);
-    }, { appearance: "plain" });
+    }, { appearance: "plain" }));
   }
 
   addButton(label, rows, row) {
