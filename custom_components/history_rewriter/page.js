@@ -937,6 +937,15 @@ class BackupsTab extends Tab {
   }
 }
 
+// From 2027.1, Home Assistant loads its selectors when something needs them, such as a card's editor.
+async function loadSelector() {
+  if (customElements.get("ha-selector") || !window.loadCardHelpers) return;
+  const { createCardElement } = await window.loadCardHelpers();
+  const card = createCardElement({ type: "entities", entities: [] }).localName;
+  await customElements.whenDefined(card);
+  await customElements.get(card).getConfigElement();
+}
+
 class HistoryRewriterPage extends HTMLElement {
   latest = undefined;
   #hass;
@@ -998,6 +1007,7 @@ class HistoryRewriterPage extends HTMLElement {
       this.#main,
     );
     this.#show(this.#tabs[0]);
+    loadSelector().catch((error) => console.error("History Rewriter couldn't load ha-selector", error));
     this.#reportMissingElements();
   }
 
