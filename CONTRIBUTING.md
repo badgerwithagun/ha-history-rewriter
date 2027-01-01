@@ -27,3 +27,15 @@ RECORDER_DB_URL=postgresql+psycopg2://user:password@127.0.0.1/empty_database pyt
 ```
 
 Dependabot opens a pull request each week for a new `homeassistant` release, and one for GitHub's actions. It leaves out the packages that Home Assistant itself pins, such as `home-assistant-frontend`. If one of those has changed, the pull request fails until you update its pin too: a test compares them with Home Assistant's own. Dependabot offers only releases that run on the Python in `.python-version`, so raise that when Home Assistant needs a newer one.
+
+## Help wanted: full support for external databases
+
+On MariaDB, MySQL and PostgreSQL, only hourly statistics are changed (see [External databases](README.md#external-databases)). Recorded states and 5-minute statistics need someone who runs the recorder on one of these, to build it and to try it on their own system. The integration is the easier half:
+
+- **Where the limit is:** `SessionWriter` in `session_writer.py` sets `tables` to `None` unless the recorder is on SQLite. Everything that leaves recent history alone checks for that. `SessionTables`, which changes the rows, already goes through SQLAlchemy and the recorder's own session.
+- **Where a run to now ends:** `runs.py` checks `uses_external_database`, and `run_folder.py` and `remap.py` check `tables`. All three stop such a run at the last whole hour.
+- **Backups made on SQLite:** the IDs in them belong to other rows after a move to another database. Their states and 5-minute statistics must stay out of it, as now.
+- **Command line:** `recorder_database.py` opens the SQLite file itself, so it needs a version that connects to a database server.
+- **Tests:** `tests/test_external_database.py` checks today's limit, so its expectations change. `tests/test_integration_writes.py` covers states and 5-minute statistics, but reads SQLite directly.
+
+When it works, remove the warning in `recorder_runs.py` and its text in `translations/en.json`, and update the README.
