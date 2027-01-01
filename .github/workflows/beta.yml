@@ -1,0 +1,18 @@
+name: Test on Home Assistant's beta
+
+on:
+  # A month's first beta comes out on a Wednesday, and its release a week later
+  schedule:
+    - cron: "41 5 * * 1,4"
+  workflow_dispatch:
+  pull_request:
+    paths: [.github/workflows/beta.yml, .github/workflows/tests.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  beta:
+    uses: ./.github/workflows/tests.yml
+    with:
+      beta: true

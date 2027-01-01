@@ -28,6 +28,8 @@ RECORDER_DB_URL=postgresql+psycopg2://user:password@127.0.0.1/empty_database pyt
 
 Dependabot opens a pull request each week for a new `homeassistant` release, and one for GitHub's actions. It leaves out the packages that Home Assistant itself pins, such as `home-assistant-frontend`. If one of those has changed, the pull request fails until you update its pin too: a test compares them with Home Assistant's own. Dependabot offers only releases that run on the Python in `.python-version`, so raise that when Home Assistant needs a newer one.
 
+Every Monday and Thursday, GitHub Actions also runs all the tests on the newest Home Assistant, betas included, to find what the next release breaks. To run it on a branch, start the "Test on Home Assistant's beta" workflow by hand. It isn't needed to merge a pull request.
+
 ## Help wanted: full support for external databases
 
 On MariaDB, MySQL and PostgreSQL, only hourly statistics are changed (see [External databases](README.md#external-databases)). Recorded states and 5-minute statistics need someone who runs the recorder on one of these, to build it and to try it on their own system. The integration is the easier half:
