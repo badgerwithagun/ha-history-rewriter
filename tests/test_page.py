@@ -381,18 +381,27 @@ def test_a_total_whose_running_total_alone_is_wrong_shows_a_difference(page):
     ])
 
 
-def test_both_lines_of_a_chart_show_where_they_cross(page):
+BLUE, ORANGE = "rgb(0, 154, 199)", "rgb(255, 152, 0)"
+
+
+@pytest.mark.parametrize("theme, recorded, recalculated", [
+    ({}, BLUE, ORANGE),
+    ({"--primary-color": "#03a9f4", "--accent-color": "#00c853"}, "rgb(3, 169, 244)", "rgb(0, 200, 83)"),
+    ({"--primary-color": "#03a9f4", "--accent-color": "#03a9f4"}, "rgb(3, 169, 244)", ORANGE),
+    ({"--primary-color": "#ff9800", "--accent-color": "#ffa000"}, ORANGE, BLUE),
+    ({"--primary-color": "light-dark(#123456, #123456)", "--accent-color": "light-dark(#fedcba, #fedcba)"},
+     "rgb(18, 52, 86)", "rgb(254, 220, 186)"),
+], ids=["default theme", "own accent", "accent same as primary", "accent like primary", "light-dark()"])
+def test_the_lines_of_a_chart_can_be_told_apart(page, theme, recorded, recalculated):
+    page.page.evaluate("""(theme) => Object.entries(theme).forEach(([name, colour]) => {
+        document.documentElement.style.setProperty(name, colour);
+    })""", theme)
     choose_sensor(page, "Heat output")
     preview(page, "Heat output")
-    lines, theme = page.locator("ha-chart-base").evaluate("""(chart) => {
-        const theme = getComputedStyle(chart);
-        return [
-            chart.data.map(({ name, color, lineStyle }) => [name, color, lineStyle.opacity]),
-            ["--primary-color", "--accent-color"].map((name) => theme.getPropertyValue(name).trim()),
-        ];
-    }""")
-    assert lines == [["Recorded", theme[0], 0.5], ["Recalculated", theme[1], 0.5]]
-    assert theme[0] != theme[1]
+    lines = page.locator("ha-chart-base").evaluate(
+        "(chart) => chart.data.map(({ name, color, lineStyle }) => [name, color, lineStyle.opacity])"
+    )
+    assert lines == [["Recorded", recorded, 0.5], ["Recalculated", recalculated, 0.5]]
 
 
 def test_hours_that_would_be_cleared_count_as_differences(page):
