@@ -167,6 +167,8 @@ If you have moved the recorder to MariaDB, MySQL or PostgreSQL, both the command
 - **Command line:** don't give `--recorder-db`. A `home-assistant_v2.db` left in the config folder from before the move is ignored.
 - **Backups made on SQLite:** `restore` in the integration puts back their hourly statistics, and adds a statistic that isn't in the external database. It can't check whether such a backup was moved from another sensor, so a typo in an edited entity ID adds a new statistic. It can't `undo` a run made on SQLite, or restore a backup of recorded states alone.
 
+Changing recorded states and 5-minute statistics there too shouldn't be hard, at least in the integration. I don't have an external database, so I can't test it on a real system, and I'm leaving it to someone who does. If that's you, a pull request is welcome: [CONTRIBUTING.md](CONTRIBUTING.md#help-wanted-full-support-for-external-databases) says where to start.
+
 # Operations supported
 
 | Command | What it does | Writes to Home Assistant |
