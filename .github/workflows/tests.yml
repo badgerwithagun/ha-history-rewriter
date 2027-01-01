@@ -4,6 +4,12 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_call:
+    inputs:
+      beta:
+        description: Test on the newest Home Assistant, betas included, in place of the pinned one
+        type: boolean
+        default: false
 
 jobs:
   test:
@@ -38,7 +44,26 @@ jobs:
         run: uv build
 
       - name: Install
+        if: ${{ !inputs.beta }}
         run: uv pip install -e '.[backtest,test]'
+
+      # Naming a beta lets uv choose newer ones. Home Assistant's own pins replace those of the test extra.
+      - name: Install with the newest Home Assistant
+        if: ${{ inputs.beta }}
+        run: |
+          uv pip install 'homeassistant>=2027.1.0b0'
+          python - > home-assistant-pins.txt <<'PYTHON'
+          import json
+          from pathlib import Path
+
+          import homeassistant
+
+          for component in ("recorder", "frontend"):
+              manifest = Path(homeassistant.__file__).parent / "components" / component / "manifest.json"
+              print(*json.loads(manifest.read_text())["requirements"], sep="\n")
+          PYTHON
+          uv pip install -e '.[test]' --override home-assistant-pins.txt
+          uv pip freeze | grep -iE '^(homeassistant|home-assistant-frontend|sqlalchemy)=='
 
       - name: Test
         run: pytest
