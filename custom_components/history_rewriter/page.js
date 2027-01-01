@@ -3,6 +3,9 @@ const HOME_ASSISTANT_ELEMENTS = [
   "ha-alert", "ha-button", "ha-card", "ha-chart-base", "ha-code-editor", "ha-menu-button", "ha-selector",
 ];
 const ELEMENTS_TIMEOUT = 10000;
+const BLUE = "#009ac7";
+const ORANGE = "#ff9800";
+const LEAST_COLOUR_DIFFERENCE = 100;
 const FIELD_HEADINGS = { state: "State", sum: "Running total, which the Energy dashboard reads" };
 const CYCLES = ["hourly", "daily", "weekly", "monthly", "quarterly", "yearly"];
 const BACKUPS_SHOWN = 20;
@@ -616,7 +619,7 @@ class RecalculateTab extends PreviewedTab {
   }
 
   chartOf(rows, unit, oldName, newName) {
-    const colour = (name) => getComputedStyle(this.page).getPropertyValue(name).trim();
+    const [oldColour, newColour] = this.lineColours();
     const line = (name, column, color) => ({
       type: "line", id: name, name, color, showSymbol: rows.length === 1, sampling: "lttb",
       // So that each line shows through the other
@@ -627,8 +630,8 @@ class RecalculateTab extends PreviewedTab {
       hass: this.hass,
       height: "300px",
       data: [
-        line(oldName, 1, colour("--primary-color") || "#009ac7"),
-        line(newName, 2, colour("--accent-color") || "#ff9800"),
+        line(oldName, 1, oldColour),
+        line(newName, 2, newColour),
       ],
       options: {
         xAxis: { type: "time" },
@@ -638,6 +641,26 @@ class RecalculateTab extends PreviewedTab {
         tooltip: { trigger: "axis" },
       },
     });
+  }
+
+  /** The theme's primary and accent colours, or another in place of an accent that looks like the primary. */
+  lineColours() {
+    const recorded = this.rgbOf(`var(--primary-color, ${BLUE})`);
+    const recalculated = [`var(--accent-color, ${ORANGE})`, ORANGE, BLUE].map((colour) => this.rgbOf(colour))
+      .find((rgb) => Math.hypot(...rgb.map((value, index) => value - recorded[index])) >= LEAST_COLOUR_DIFFERENCE);
+    return [recorded, recalculated].map((rgb) => `rgb(${rgb.join(", ")})`);
+  }
+
+  /** The chart can't read every kind of CSS colour, such as light-dark(), so the browser works it out. */
+  rgbOf(colour) {
+    const sample = element("span");
+    sample.style.color = colour;
+    this.page.shadowRoot.append(sample);
+    const context = element("canvas", { width: 1, height: 1 }).getContext("2d");
+    context.fillStyle = getComputedStyle(sample).color;
+    sample.remove();
+    context.fillRect(0, 0, 1, 1);
+    return [...context.getImageData(0, 0, 1, 1).data.slice(0, 3)];
   }
 
   countsOf(heading, statistics) {
