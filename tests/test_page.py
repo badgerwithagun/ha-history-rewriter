@@ -435,6 +435,30 @@ def test_a_preview_of_other_fields_cant_be_written(page):
     expect(page.get_by_text("Preview again to write.")).to_be_visible()
 
 
+def test_changing_which_definition_is_used_is_next_to_it(page):
+    def assert_in_order(*shown):
+        tops = [each.bounding_box()["y"] for each in shown]
+        assert tops == sorted(tops)
+
+    totals = page.get_by_role("heading", name="Totals that follow this sensor")
+    choose_sensor(page, "Heat supplied")
+    try_another = page.get_by_text("Try a different one")
+    expect(try_another).to_be_visible()
+    assert_in_order(page.locator("#definition"), try_another, totals, page.locator("#preview"))
+
+    try_another.click()
+    use_saved = page.get_by_text("Use the saved one")
+    expect(use_saved).to_be_visible()
+    expect(page.locator("ha-code-editor")).to_be_visible()
+    values = page.get_by_role("heading", name="Values to hold for the whole period")
+    unchanged = page.get_by_text("This doesn't change the sensor's own definition.")
+    assert_in_order(page.locator("ha-code-editor"), unchanged, use_saved, values, totals, page.locator("#preview"))
+
+    use_saved.click()
+    expect(page.locator("#definition")).to_be_visible()
+    expect(values).to_have_count(0)
+
+
 def test_part_of_the_history_can_be_written(page):
     choose_sensor(page, "Heat output")
     page.get_by_text("Part of it").click()
